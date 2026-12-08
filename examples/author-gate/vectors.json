@@ -278,6 +278,15 @@
       "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "risk-invalid", "permit": null}
     },
     {
+      "id": "risk-not-a-string-refused",
+      "covers": ["risk", "fail-closed"],
+      "note": "自报风险不是字符串（这里是列表）：按请求格式拒绝（reason 为 request），先于风险取值核对与受管登记定级，不签许可。",
+      "snapshot": {"registry": {"high_risk": ["W-A"]}},
+      "stage": "permit",
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "risk": ["high"], "ack": "W-A:engine-alpha:code", "run_id": "run-1"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "request", "permit": null}
+    },
+    {
       "id": "high-risk-first-writer",
       "covers": ["second-family"],
       "note": "高风险关联集的第一位写方放行。",
@@ -530,6 +539,72 @@
       "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
       "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-UNKNOWN", "AUTHOR-LAUNCH-DUAL-EXISTING"],
                  "linked_ids": ["W-A"], "lock_before": {"state": "unknown", "family": null}}
+    },
+    {
+      "id": "resume-lock-imported-by-untrusted-link-refused",
+      "covers": ["dual-existing", "writer-resume", "linked-set"],
+      "note": "受管写方锁登记在只经日志目录（不受信）parents 连来的任务上：不覆盖本任务，不能放行续写，按已双作者拒绝；锁照样计入关联集。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A-CHILD": "engine-alpha"}},
+                   "log_registry": {"parents": {"W-A-CHILD": ["W-A"]}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "stage": "permit",
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code", "run_id": "run-1"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DUAL-EXISTING"], "missing_approval": "second_family_exception",
+                 "linked_ids": ["W-A", "W-A-CHILD"], "lock_before": {"state": "locked", "family": "engine-alpha"}, "permit": null}
+    },
+    {
+      "id": "resume-author-imported-by-untrusted-link-refused",
+      "covers": ["dual-existing", "writer-resume", "linked-set"],
+      "note": "受管写方锁在本任务上，但原写家的作者记录只在经不受信 parents 连来的任务上：不是覆盖本任务的可信证据，不放行续写，按已双作者拒绝。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}},
+                   "log_registry": {"parents": {"W-A-CHILD": ["W-A"]}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A-CHILD", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "stage": "permit",
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code", "run_id": "run-1"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DUAL-EXISTING"], "missing_approval": "second_family_exception",
+                 "authors_before": ["engine-alpha", "engine-beta"], "lock_before": {"state": "locked", "family": "engine-alpha"},
+                 "permit": null}
+    },
+    {
+      "id": "resume-untrusted-author-claim-refused",
+      "covers": ["dual-existing", "writer-resume", "fail-closed"],
+      "note": "原写家对本任务的作者身份只有日志目录（不受信）登记的声称：照样计作者，但不能借此放行续写，按已双作者拒绝。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}},
+                   "log_registry": {"authors": {"W-A": ["engine-alpha"]}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "stage": "permit",
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code", "run_id": "run-1"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DUAL-EXISTING"], "authors_before": ["engine-alpha", "engine-beta"],
+                 "permit": null}
+    },
+    {
+      "id": "resume-trusted-evidence-with-untrusted-history",
+      "covers": ["dual-existing", "writer-resume", "linked-set", "permit"],
+      "note": "原写家在本任务上有受管写方锁和自己的运行记录；不受信 parents 只连来另一家的历史，作者集扩大为两家，原写家照常续写并签许可。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}},
+                   "log_registry": {"parents": {"W-A-CHILD": ["W-A"]}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"},
+        {"work_id": "W-A-CHILD", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "stage": "permit",
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code", "run_id": "run-1"},
+      "expect": {"allowed": true, "codes": [], "risk": "high", "linked_ids": ["W-A", "W-A-CHILD"],
+                 "authors_before": ["engine-alpha", "engine-beta"], "lock_before": {"state": "locked", "family": "engine-alpha"},
+                 "permit": {"family": "engine-alpha", "risk": "high", "authors_before": ["engine-alpha", "engine-beta"],
+                            "exception_id": null}}
+    },
+    {
+      "id": "resume-untrusted-link-lock-still-binds-others",
+      "covers": ["dual-existing", "writer-resume", "linked-set", "writer-lock"],
+      "note": "经不受信 parents 连来的受管写方锁不能放行续写，但照样约束其他家：另一家报写方锁不符与已双作者。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A-CHILD": "engine-alpha"}},
+                   "log_registry": {"parents": {"W-A-CHILD": ["W-A"]}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"], "missing_approval": "lock_exception",
+                 "lock_before": {"state": "locked", "family": "engine-alpha"}}
     },
     {
       "id": "resume-model-of-other-family",

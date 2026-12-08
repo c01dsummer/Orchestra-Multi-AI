@@ -171,6 +171,24 @@ def canonical_sha256(record):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def linked_digest(ids):
+    """linked_ids_sha256 as contract section 8 states it: the SHA-256 of the ids, sorted, as a JSON array."""
+    return hashlib.sha256(json.dumps(sorted(ids)).encode("utf-8")).hexdigest()
+
+
+# A ledger line is JSON text: an escaped lone surrogate parses into a string no UTF-8 encoder accepts.
+LONE_SURROGATES = (json.loads('"\\ud800"'), json.loads('"\\udfff"'))
+
+
+def lenient_digests(record):
+    """{how: digest}: digests a writer could have taken over RECORD by encoding what UTF-8 cannot; none is canonical."""
+    text = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    escaped = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    digests = {errors: hashlib.sha256(text.encode("utf-8", errors)).hexdigest()
+               for errors in ("surrogatepass", "replace", "backslashreplace")}
+    return {**digests, "ascii-escaped": hashlib.sha256(escaped.encode("ascii")).hexdigest()}
+
+
 def run_child(*args):
     """Run a child Python offline; it writes UTF-8 (-X utf8 survives -I) and the parent decodes UTF-8 strictly."""
     env = {key: value for key, value in os.environ.items() if key != "ORCHESTRA_PRIVATE_WORDS"}
@@ -922,6 +940,176 @@ class WriterResumeTests(unittest.TestCase):
                 # The same original writer leaving the risk out still resumes.
                 result = gate.evaluate(writer("engine-alpha"), snapshot, policy(), "permit")
                 self.assertEqual((result["allowed"], result["risk"]), (True, risk))
+
+
+class ResumeEvidenceTrustTests(unittest.TestCase):
+    """The original writer resumes a high-risk set both pair families wrote only on trusted evidence that covers the
+    requested task (contract section 5): the managed writer lock, and the writer's own author record (a run, a permit
+    line or a managed registry entry), each on that task or on one the managed registry's parents link to it. The log
+    registry's parents and engine authors still widen the set and its history, so whatever they bring in still refuses
+    (a lock, a conflict, a second author), but neither carries in a lock or an author record that resumes. In every
+    snapshot here W-A is high risk in the managed registry and engine-beta has written it."""
+
+    PAIR = ["engine-alpha", "engine-beta"]
+    LOCKED = {"state": "locked", "family": "engine-alpha"}
+    DUAL = ["AUTHOR-LAUNCH-DUAL-EXISTING"]
+    # The approval each primary code below needs (README, outputs), restated here.
+    MISSING = {"AUTHOR-LAUNCH-DUAL-EXISTING": "second_family_exception",
+               "AUTHOR-LAUNCH-SECOND-FAMILY": "second_family_exception", "AUTHOR-LOCK-MISMATCH": "lock_exception",
+               "AUTHOR-LOCK-CONFLICT": "writer_lock_reconciliation"}
+    # engine-alpha's author record, from each source the launch counts (contract section 2, author families A).
+    KINDS = ("run", "failed run, role other", "in-flight permit", "older permit line", "managed author")
+    # Parents joining W-A-CHILD to W-A, either way round, as a list or as a single id.
+    LINKS = ({"W-A-CHILD": ["W-A"]}, {"W-A": "W-A-CHILD"})
+    # (managed lock on, engine-alpha's record on): at least one of them on W-A-CHILD, so only the link reaches it.
+    ACROSS = (("W-A", "W-A-CHILD"), ("W-A-CHILD", "W-A"), ("W-A-CHILD", "W-A-CHILD"))
+
+    def snapshot(self, lock_on="W-A", alpha_on="W-A", kind="run", link=None, parents=LINKS[0]):
+        """The managed writer lock engine-alpha on LOCK_ON and engine-alpha's author record of KIND (None: no record)
+        on ALPHA_ON; when LINK names a registry (registry or log_registry), PARENTS there join W-A-CHILD to W-A."""
+        registry = {"high_risk": ["W-A"], "writer_locks": {lock_on: "engine-alpha"}}
+        snapshot = {"registry": registry, "runs": [{"work_id": "W-A", "engine": "engine-beta", "role": "code"}],
+                    "permits": []}
+        if kind == "run":
+            snapshot["runs"].append({"work_id": alpha_on, "engine": "engine-alpha", "role": "code"})
+        elif kind == "failed run, role other":
+            snapshot["runs"].append({"work_id": alpha_on, "engine": "engine-alpha", "role": "other", "result": "failed"})
+        elif kind == "in-flight permit":
+            snapshot["permits"].append(permit_line("p-alpha", alpha_on, "engine-alpha", run_id="run-alpha"))
+        elif kind == "older permit line":
+            snapshot["permits"].append(permit_line("p-alpha", alpha_on, "engine-alpha"))
+        elif kind == "managed author":
+            registry["authors"] = {alpha_on: ["engine-alpha"]}
+        if link is not None:
+            snapshot.setdefault(link, {})["parents"] = parents
+        return snapshot
+
+    def assertDecides(self, req, snapshot, codes, linked, authors=PAIR, lock=LOCKED):
+        """REQ on SNAPSHOT at both stages: admitted when CODES is empty, else refused with exactly CODES, over the
+        facts given; and issue_permit issues a permit with those facts exactly when admitted."""
+        missing = self.MISSING[codes[0]] if codes else None
+        for stage in ("early", "permit"):
+            with self.subTest(stage=stage):
+                result = gate.evaluate(req, snapshot, policy(), stage)
+                self.assertEqual((result["allowed"], result["codes"], result["missing_approval"], result["risk"],
+                                  result["linked_ids"], result["authors_before"], result["lock_before"]),
+                                 (not codes, codes, missing, "high", linked, authors, lock))
+        out = gate.issue_permit(req, snapshot, policy(), "p-new")
+        if codes:
+            self.assertIsNone(out["permit"])
+            self.assertEqual(out["refusal"]["codes"], codes)
+            return
+        self.assertIsNone(out["refusal"], out["result"]["codes"])
+        permit = out["permit"]
+        self.assertEqual((permit["family"], permit["risk"], permit["linked_ids_sha256"], permit["authors_before"],
+                          permit["lock_before"], permit["exception_id"]),
+                         (req["engine"], "high", linked_digest(linked), authors, lock, None))
+
+    def test_trusted_evidence_on_the_task_or_across_managed_parents_resumes(self):
+        for kind in self.KINDS:
+            with self.subTest(kind=kind, link=None):
+                self.assertDecides(writer("engine-alpha"), self.snapshot(kind=kind), [], ["W-A"])
+            for lock_on, alpha_on in (("W-A", "W-A"),) + self.ACROSS:
+                for parents in self.LINKS:
+                    snapshot = self.snapshot(lock_on, alpha_on, kind, "registry", parents)
+                    with self.subTest(kind=kind, lock_on=lock_on, alpha_on=alpha_on, parents=parents):
+                        self.assertDecides(writer("engine-alpha"), snapshot, [], ["W-A", "W-A-CHILD"])
+
+    def test_a_lock_or_author_record_the_log_registry_links_in_does_not_resume(self):
+        # The same records as above, joined by the log registry's parents instead: the set is still dual-authored and
+        # still locked by the managed lock, but nothing that covers W-A through trusted links shows who resumes.
+        for kind in self.KINDS:
+            for lock_on, alpha_on in self.ACROSS:
+                for parents in self.LINKS:
+                    snapshot = self.snapshot(lock_on, alpha_on, kind, "log_registry", parents)
+                    with self.subTest(kind=kind, lock_on=lock_on, alpha_on=alpha_on, parents=parents):
+                        self.assertDecides(writer("engine-alpha"), snapshot, self.DUAL, ["W-A", "W-A-CHILD"])
+
+    def test_a_log_registry_author_claim_counts_but_never_resumes(self):
+        # The log registry may add engine authors (contract section 2): its claim that engine-alpha wrote makes the set
+        # dual-authored, but it is no trusted record of the writer, on the task or on a task linked either way.
+        def claimed(task, link=None):
+            snapshot = self.snapshot(kind=None, link=link)
+            snapshot.setdefault("log_registry", {})["authors"] = {task: ["engine-alpha"]}
+            return snapshot
+
+        for label, snapshot, linked in (("on the task", claimed("W-A"), ["W-A"]),
+                                        ("on a managed-linked task", claimed("W-A-CHILD", "registry"), ["W-A", "W-A-CHILD"]),
+                                        ("on a log-linked task", claimed("W-A-CHILD", "log_registry"),
+                                         ["W-A", "W-A-CHILD"])):
+            with self.subTest(claim=label):
+                self.assertDecides(writer("engine-alpha"), snapshot, self.DUAL, linked)
+        # Beside engine-alpha's own run on the task, the same claim neither adds nor takes away anything.
+        snapshot = {**self.snapshot(), "log_registry": {"authors": {"W-A": ["engine-alpha"]}}}
+        self.assertDecides(writer("engine-alpha"), snapshot, [], ["W-A"])
+
+    def test_every_hop_to_the_writer_record_must_be_managed(self):
+        # W-A -- W-A-CHILD -- W-A-CHILD-2, each hop's parents in either registry; the managed lock and engine-alpha's run
+        # are on W-A-CHILD-2. They cover a requested task only over managed hops; on W-A-CHILD-2 itself they always do,
+        # however engine-beta's history on W-A is linked in.
+        linked = ["W-A", "W-A-CHILD", "W-A-CHILD-2"]
+        for first in ("registry", "log_registry"):
+            for second in ("registry", "log_registry"):
+                snapshot = {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A-CHILD-2": "engine-alpha"}},
+                            "runs": [{"work_id": "W-A", "engine": "engine-beta", "role": "code"},
+                                     {"work_id": "W-A-CHILD-2", "engine": "engine-alpha", "role": "code"}]}
+                snapshot.setdefault(first, {}).setdefault("parents", {})["W-A-CHILD"] = ["W-A"]
+                snapshot.setdefault(second, {}).setdefault("parents", {})["W-A-CHILD-2"] = "W-A-CHILD"
+                for work_id, managed in (("W-A", first == second == "registry"), ("W-A-CHILD", second == "registry"),
+                                         ("W-A-CHILD-2", True)):
+                    with self.subTest(first=first, second=second, work_id=work_id):
+                        self.assertDecides(writer("engine-alpha", work_id), snapshot, [] if managed else self.DUAL,
+                                           linked)
+
+    def test_whatever_the_log_registry_links_in_still_refuses(self):
+        log_linked = self.snapshot(lock_on="W-A-CHILD", link="log_registry")
+        for engine, fields in (("engine-beta", {}), ("engine-gamma", {"model": "gamma-code"})):
+            with self.subTest(lock="linked in", engine=engine):
+                self.assertDecides(writer(engine, **fields), log_linked, ["AUTHOR-LOCK-MISMATCH"] + self.DUAL,
+                                   ["W-A", "W-A-CHILD"])
+        conflict = self.snapshot(link="log_registry")
+        conflict["registry"]["writer_locks"] = {"W-A": "engine-alpha", "W-A-CHILD": "engine-beta"}
+        for engine in self.PAIR:
+            with self.subTest(lock="conflicting", engine=engine):
+                self.assertDecides(writer(engine), conflict, ["AUTHOR-LOCK-CONFLICT"] + self.DUAL, ["W-A", "W-A-CHILD"],
+                                   lock={"state": "conflict", "family": None})
+        # Not yet dual-authored: the linked-in lock still locks, so engine-alpha writes as the first writer would.
+        single = {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A-CHILD": "engine-alpha"}},
+                  "log_registry": {"parents": {"W-A-CHILD": ["W-A"]}},
+                  "runs": [{"work_id": "W-A-CHILD", "engine": "engine-alpha", "role": "code"}]}
+        with self.subTest(lock="linked in", authors="engine-alpha only"):
+            self.assertDecides(writer("engine-beta"), single, ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-SECOND-FAMILY"],
+                               ["W-A", "W-A-CHILD"], authors=["engine-alpha"])
+            self.assertDecides(writer("engine-alpha"), single, [], ["W-A", "W-A-CHILD"], authors=["engine-alpha"])
+        # History linked in: engine-beta's run on W-A-CHILD makes the set dual-authored. The original writer resumes on
+        # its trusted lock and run of W-A, an agreeing lock linked in changes nothing, and nobody may review.
+        history = self.snapshot(link="log_registry")
+        history["runs"] = [{"work_id": "W-A", "engine": "engine-alpha", "role": "code"},
+                           {"work_id": "W-A-CHILD", "engine": "engine-beta", "role": "code"}]
+        agreeing = copy.deepcopy(history)
+        agreeing["registry"]["writer_locks"]["W-A-CHILD"] = "engine-alpha"
+        for label, snapshot in (("history", history), ("agreeing lock", agreeing)):
+            with self.subTest(linked_in=label):
+                self.assertDecides(writer("engine-alpha"), snapshot, [], ["W-A", "W-A-CHILD"])
+                self.assertDecides(writer("engine-beta"), snapshot, ["AUTHOR-LOCK-MISMATCH"] + self.DUAL,
+                                   ["W-A", "W-A-CHILD"])
+                for engine, reason in (("engine-alpha", "review-author"), ("engine-beta", "review-author"),
+                                       ("engine-gamma", "review-high-risk-family")):
+                    result = gate.evaluate(reviewer(engine, "high"), snapshot, policy(), "permit")
+                    self.assertEqual((result["allowed"], result["codes"], result["reason"]),
+                                     (False, ["AUTHOR-LAUNCH-DENIED"], reason))
+
+    def test_a_review_of_the_task_is_no_author_record(self):
+        # Roles keep their meaning (contract section 2): engine-alpha's review of W-A makes it no author, so with the
+        # managed lock alone it would become the second one.
+        for label, ledger, line in (("review run", "runs", {"work_id": "W-A", "engine": "engine-alpha", "role": "review"}),
+                                    ("review permit", "permits",
+                                     permit_line("p-alpha", family="engine-alpha", role="review", run_id="run-alpha"))):
+            snapshot = self.snapshot(kind=None)
+            snapshot[ledger] = snapshot[ledger] + [line]
+            with self.subTest(record=label):
+                self.assertDecides(writer("engine-alpha"), snapshot, ["AUTHOR-LAUNCH-SECOND-FAMILY"], ["W-A"],
+                                   authors=["engine-beta"])
 
 
 class RecordTests(unittest.TestCase):
@@ -2020,6 +2208,36 @@ class RegistryTrustTests(unittest.TestCase):
                 self.assertIsNotNone(out["permit"], out["result"]["codes"])
                 self.assertEqual((out["result"]["risk"], out["permit"]["risk"]), ("high", "high"))
 
+    def test_a_risk_that_is_not_a_string_is_a_malformed_request(self):
+        # The request's shape is checked before its risk (contract section 4, steps 1 and 6): a stated risk that is not
+        # a string, a falsy one included, is refused with reason request, never risk-required or risk-invalid, whether
+        # or not the managed registry classifies the task.
+        registered = {"registry": {"high_risk": ["W-A"]}}
+        for risk in (0, 1, 1.5, True, False, ["high"], {"high": True}):
+            for label, req, snapshot in (("writer", writer("engine-alpha", risk=risk), {}),
+                                         ("writer, registered", writer("engine-alpha", risk=risk), registered),
+                                         ("review", reviewer("engine-alpha", risk), beta_wrote(high=False)),
+                                         ("review, registered", reviewer("engine-alpha", risk), beta_wrote())):
+                for stage in ("early", "permit"):
+                    with self.subTest(risk=risk, launch=label, stage=stage):
+                        result = gate.evaluate(req, snapshot, policy(), stage)
+                        self.assertEqual((result["allowed"], result["codes"], result["reason"], result["missing_approval"]),
+                                         (False, ["AUTHOR-LAUNCH-DENIED"], "request", None))
+                with self.subTest(risk=risk, launch=label, stage="issue"):
+                    out = gate.issue_permit(req, snapshot, policy(), "p-1")
+                    self.assertEqual((out["permit"], out["result"]["codes"], out["result"]["reason"]),
+                                     (None, ["AUTHOR-LAUNCH-DENIED"], "request"))
+        # A string keeps its own reasons: another string is risk-invalid, and so is an empty one for a writer, while a
+        # review, which must state its risk, is risk-required without one.
+        for label, req, snapshot, reason in (("writer, another string", writer("engine-alpha", risk="critical"), {},
+                                              "risk-invalid"),
+                                             ("writer, empty", writer("engine-alpha", risk=""), {}, "risk-invalid"),
+                                             ("review, empty", reviewer("engine-alpha", ""), beta_wrote(high=False),
+                                              "risk-required")):
+            with self.subTest(string=label):
+                result = gate.evaluate(req, snapshot, policy())
+                self.assertEqual((result["codes"], result["reason"]), (["AUTHOR-LAUNCH-DENIED"], reason))
+
     def test_log_registry_parents_and_authors_still_count(self):
         parents = {"registry": {"high_risk": ["W-A-CHILD"]}, "log_registry": {"parents": {"W-A-CHILD": ["W-A"]}},
                    "runs": beta_wrote()["runs"]}
@@ -2038,6 +2256,138 @@ class RegistryTrustTests(unittest.TestCase):
             with self.subTest(refused=label):
                 self.assertEqual(gate.evaluate(writer("engine-alpha"), {"log_registry": untrusted}, policy())["codes"],
                                  [code])
+
+
+class PermitContentTests(unittest.TestCase):
+    """A v2 delivery verifies only a permit it can check as issued (contract sections 8 and 10): linked_ids_sha256 is a
+    SHA-256 as 64 lowercase hexadecimal digits, and the line encodes as the canonical UTF-8 JSON its digest is over. Any
+    other permit is invalid, never an exception. Launch reads the very same lines as before, as author, lock and
+    consumption history; legacy rows stay legacy; and a permit's signed bytes stay those of its canonical JSON."""
+
+    STRING_FIELDS = ("run_id", "linked_ids_sha256", "risk", "auth_resolved", "model", "policy", "entry", "issued_at")
+
+    def setUp(self):
+        out = gate.issue_permit(writer("engine-beta", run_id="run-b", model="beta-code", auth_resolved="pool-b"), {},
+                                policy(), "p-1")
+        self.permit, self.row = out["permit"], run_row(out)
+
+    def odd_digests(self):
+        """(label, permit): the issued permit with a linked_ids_sha256 not of the documented shape."""
+        digest = self.permit["linked_ids_sha256"]
+        self.assertNotEqual(digest.upper(), digest)
+        values = [("empty", ""), ("upper case", digest.upper()), ("63 digits", digest[:63]), ("65 digits", digest + "0"),
+                  ("not hexadecimal", "g" * 64), ("prefixed", "sha256:" + digest), ("0x", "0x" + digest[2:]),
+                  ("leading space", " " + digest[1:]), ("trailing newline", digest[:63] + "\n"),
+                  ("non-ASCII digits", chr(0x660) * 64), ("null", None), ("number", 0), ("list", [digest])]
+        return ([("left out", without(self.permit, "linked_ids_sha256"))]
+                + [(label, {**self.permit, "linked_ids_sha256": value}) for label, value in values])
+
+    def unencodable(self):
+        """(label, permit): the issued permit with a lone surrogate in one value the launch does not read."""
+        lines = []
+        for lone in LONE_SURROGATES:
+            name = "U+%04X" % ord(lone)
+            lines += [("%s %s" % (field, name), {**self.permit, field: self.permit[field] + lone})
+                      for field in self.STRING_FIELDS]
+            lines += [("authors_before " + name, {**self.permit, "authors_before": [lone]}),
+                      ("lock_before " + name, {**self.permit, "lock_before": {"state": "none", "family": lone}})]
+        return lines
+
+    def assertInvalid(self, row, records, **options):
+        status, errors = gate.permit_evidence(row, [row], records, **options)
+        self.assertEqual(status, "invalid")
+        self.assertTrue(errors)
+        # Fixed explanations a caller can print: never the line's own unencodable content.
+        self.assertTrue(all(isinstance(error, str) for error in errors), errors)
+        self.assertIsInstance("\n".join(errors).encode("utf-8"), bytes)
+
+    OPTIONS = ({}, {"require": True}, {"families": FAMILIES})
+
+    def test_delivery_verifies_only_a_linked_set_digest_of_sha256_shape(self):
+        self.assertEqual(self.permit["linked_ids_sha256"], linked_digest(["W-A"]))
+        self.assertEqual(gate.permit_evidence(self.row, [self.row], [self.permit]), ("verified", []))
+        # Delivery reads no registry: any digest of that shape is one it cannot tell from the set's own.
+        other = {**self.permit, "linked_ids_sha256": linked_digest(["W-A", "W-A-CHILD"])}
+        claimed = dict(self.row, launch_permit_sha256=canonical_sha256(other))
+        self.assertEqual(gate.permit_evidence(claimed, [claimed], [other]), ("verified", []))
+        for label, restated in self.odd_digests():
+            claimed = dict(self.row, launch_permit_sha256=canonical_sha256(restated))
+            inner = dict(claimed, run_id="run-inner")
+            for options in self.OPTIONS:
+                with self.subTest(digest=label, options=sorted(options)):
+                    self.assertInvalid(claimed, [restated], **options)
+                    self.assertInvalid(inner, [restated], outer_run_id="run-b", **options)
+
+    def test_delivery_fails_closed_on_a_permit_it_cannot_encode(self):
+        # Whatever digest the row carries (the one issued, or one a lenient writer took), the line is invalid.
+        for label, restated in self.unencodable():
+            digests = {"as issued": self.row["launch_permit_sha256"], **lenient_digests(restated)}
+            for how, digest in digests.items():
+                claimed = dict(self.row, launch_permit_sha256=digest)
+                inner = dict(claimed, run_id="run-inner")
+                for options in self.OPTIONS:
+                    with self.subTest(value=label, digest=how, options=sorted(options)):
+                        self.assertInvalid(claimed, [restated], **options)
+                        self.assertInvalid(inner, [restated], outer_run_id="run-b", **options)
+        # A line of another id is never this permit: one that cannot be encoded leaves the verdict alone.
+        other = {**permit_line("p-9", "W-C", run_id="run-9"), "auth_resolved": "pool-" + LONE_SURROGATES[0]}
+        for options in self.OPTIONS:
+            with self.subTest(other_line=True, options=sorted(options)):
+                self.assertEqual(gate.permit_evidence(self.row, [self.row], [other, self.permit], **options),
+                                 ("verified", []))
+
+    def test_launch_still_reads_the_same_lines_and_legacy_rows_stay_legacy(self):
+        locked = {"state": "locked", "family": "engine-beta"}
+        base = sequence(EXCEPTION_SEQUENCE)["snapshot"]
+        consume = writer("engine-alpha", exception_id="EXC-W-A-1", now="2026-01-02T00:00:00+00:00",
+                         input_sha256=approval("EXC-W-A-1")["input_sha256"])
+        legacy = without(self.row, "author_launch_policy")
+        for label, line in self.odd_digests() + self.unencodable():
+            for stage in ("early", "permit"):
+                with self.subTest(line=label, stage=stage):
+                    result = gate.evaluate(writer("engine-alpha"), {"permits": [line]}, policy(), stage)
+                    self.assertEqual((result["allowed"], result["codes"], result["authors_before"], result["lock_before"],
+                                      result["warnings"]), (False, ["AUTHOR-LOCK-MISMATCH"], ["engine-beta"], locked, []))
+                    result = gate.evaluate(writer("engine-alpha"), {"registry": {"high_risk": ["W-A"]}, "permits": [line]},
+                                           policy(), stage)
+                    self.assertEqual(result["codes"], ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-SECOND-FAMILY"])
+                    result = gate.evaluate(writer("engine-beta"), {"permits": [line]}, policy(), stage)
+                    self.assertEqual((result["allowed"], result["authors_before"], result["warnings"]),
+                                     (True, ["engine-beta"], []))
+            with self.subTest(line=label, stage="issue"):
+                # The same family writes on, and its own new permit verifies beside the old line.
+                out = gate.issue_permit(writer("engine-beta", run_id="run-2"), {"permits": [line]}, policy(), "p-2")
+                self.assertIsNotNone(out["permit"], out["result"]["codes"])
+                row = run_row(out)
+                self.assertEqual(gate.permit_evidence(row, [row], [line, out["permit"]]), ("verified", []))
+            with self.subTest(line=label, stage="consumption"):
+                marker = dict(line, permit_id="p-old", work_id="W-C", family="engine-alpha", exception_id="EXC-W-A-1")
+                result = gate.evaluate(consume, {**base, "permits": [marker]}, policy(), "permit")
+                self.assertEqual(result["codes"], ConsumptionMarkerTests.CONSUMED)
+            with self.subTest(line=label, stage="legacy row"):
+                self.assertEqual(gate.permit_evidence(legacy, [legacy], [line]), ("legacy", []))
+                status, errors = gate.permit_evidence(legacy, [legacy], [line], require=True)
+                self.assertEqual(status, "legacy")
+                self.assertTrue(errors)
+
+    def test_a_permit_signs_its_canonical_utf8_json(self):
+        # Labels outside ASCII are kept as UTF-8, never escaped, and the linked set's digest is the contract's: a
+        # permit that verifies is signed over the same bytes as before.
+        snapshot = {"registry": {"parents": {"W-A-CHILD": ["W-A"]}}}
+        out = gate.issue_permit(writer("engine-beta", run_id="run-b", auth_resolved="档位-乙"), snapshot, policy(), "p-1",
+                                entry="宿主入口")
+        permit = out["permit"]
+        self.assertIsNotNone(permit, out["result"]["codes"])
+        self.assertEqual((permit["linked_ids_sha256"], permit["auth_resolved"], permit["entry"]),
+                         (linked_digest(["W-A", "W-A-CHILD"]), "档位-乙", "宿主入口"))
+        self.assertEqual(out["permit_sha256"], canonical_sha256(permit))
+        self.assertEqual(gate.permit_sha256(permit), canonical_sha256(permit))
+        escaped = json.dumps(permit, sort_keys=True, separators=(",", ":")).encode("ascii")
+        self.assertNotEqual(out["permit_sha256"], hashlib.sha256(escaped).hexdigest())
+        row = run_row(out)
+        for options in self.OPTIONS:
+            with self.subTest(options=sorted(options)):
+                self.assertEqual(gate.permit_evidence(row, [row], [permit], **options), ("verified", []))
 
 
 class InterfaceDocumentationTests(unittest.TestCase):
@@ -2059,6 +2409,15 @@ class InterfaceDocumentationTests(unittest.TestCase):
         self.assertEqual(sorted(names), ["evaluate", "issue_permit", "permit_evidence", "run_document"])
         for name in names:
             self.assertTrue(callable(getattr(gate, name, None)), name)
+
+    def test_the_risk_row_names_each_reason_a_stated_risk_is_refused_under(self):
+        # The verdicts are RegistryTrustTests': request for a risk that is not a string, risk-invalid for another
+        # string, risk-required for a review that states none. The request table's risk row tells a caller all three.
+        rows = [line for line in README.read_text(encoding="utf-8").splitlines() if line.startswith("| `risk` |")]
+        self.assertEqual(len(rows), 1)
+        for reason in ("request", "risk-invalid", "risk-required"):
+            with self.subTest(reason=reason):
+                self.assertRegex(rows[0], r"(?<![\w-])" + re.escape(reason) + r"(?![\w-])")
 
 
 class ExportCheckTests(unittest.TestCase):
