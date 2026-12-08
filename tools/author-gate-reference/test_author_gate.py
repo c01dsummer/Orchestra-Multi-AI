@@ -2,6 +2,7 @@
 
 import ast
 import copy
+import datetime as dt
 import hashlib
 import json
 import os
@@ -11,7 +12,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 import author_gate as gate
 
@@ -240,6 +243,47 @@ def run_row(out):
             "actual_engine_families": [permit["family"]]}
 
 
+# Instants are frozen here as datetime values, never read back through datetime.fromisoformat.
+UTC = dt.timezone.utc
+T0 = dt.datetime(2026, 1, 2, tzinfo=UTC)  # 2026-01-02T00:00:00Z, the fixtures' default time
+MICRO = dt.timedelta(microseconds=1)
+
+
+def t0(microseconds=0):
+    return T0 + dt.timedelta(microseconds=microseconds)
+
+
+def utc_text(instant):
+    """INSTANT as every supported Python has always read it: extended, six fraction digits and +00:00."""
+    return instant.isoformat(timespec="microseconds")
+
+
+# The format Python 3.10 documents for fromisoformat, which every later Python reads alike:
+# YYYY-MM-DD[*HH[:MM[:SS[.fff[fff]]]][+HH:MM[:SS[.ffffff]]]]. Python 3.11 and later read far more.
+PY310_TIME = r"\d{2}(?::\d{2}(?::\d{2}(?:\.\d{3}(?:\d{3})?)?)?)?(?:[+-]\d{2}:\d{2}(?::\d{2}(?:\.\d{6})?)?)?"
+PY310 = {"date": r"\d{4}-\d{2}-\d{2}", "time": PY310_TIME, "datetime": r"\d{4}-\d{2}-\d{2}(?:." + PY310_TIME + ")?"}
+
+
+def py310_bindings():
+    """Stand-ins for every name the gate binds to datetime or to its date, datetime and time classes: the same, but
+    their fromisoformat refuses anything outside that documented format. Normalizing first and then parsing is
+    unaffected; a spelling left to the running interpreter is decided differently under them on 3.11 and later."""
+    def narrowed(base, grammar):
+        class Narrowed(base):
+            @classmethod
+            def fromisoformat(cls, text):
+                if isinstance(text, str) and re.fullmatch(grammar, text, re.ASCII | re.DOTALL) is None:
+                    raise ValueError("Python 3.10 does not read this")
+                return super().fromisoformat(text)
+        return Narrowed
+
+    classes = {name: narrowed(getattr(dt, name), grammar) for name, grammar in PY310.items()}
+    module = types.ModuleType(dt.__name__)
+    module.__dict__.update(vars(dt), **classes)
+    swaps = [(dt, module)] + [(getattr(dt, name), cls) for name, cls in classes.items()]
+    return {name: new for name, value in vars(gate).items() for old, new in swaps if value is old}
+
+
 class VectorTests(unittest.TestCase):
     def test_every_entry_has_the_documented_shape(self):
         document = vectors()
@@ -327,7 +371,7 @@ class VectorTests(unittest.TestCase):
         covers = {tag for item in document["vectors"] + document["sequences"] for tag in item["covers"]}
         self.assertLessEqual({"writer-lock", "second-family", "dual-existing", "review", "serialization",
                               "probe-identity", "probe-isolation", "probe-purpose", "fail-closed", "exception",
-                              "permit", "family", "linked-set", "risk", "ack", "writer-resume"}, covers)
+                              "permit", "family", "linked-set", "risk", "ack", "writer-resume", "time"}, covers)
 
     def test_contract_and_vectors_name_the_same_codes(self):
         documented = set(CODE.findall(CONTRACT.read_text(encoding="utf-8")))
@@ -1739,6 +1783,168 @@ class IssuedAtTests(unittest.TestCase):
                     status, errors = gate.permit_evidence(inner, [inner], [permit], outer_run_id="run-b", **options)
                     self.assertEqual(status, "invalid")
                     self.assertTrue(errors)
+
+
+class PortableTimeTests(unittest.TestCase):
+    """A time with its zone (contract section 2) is read by one grammar on every supported Python, 3.10 to 3.12, and
+    wherever a time is read: issued_at at issuance and at a v2 delivery, a void's voided_at at launch and at delivery,
+    and an exception's now, not_before and expires_at. Each text is kept as written."""
+
+    # (text, the instant it names): ISO 8601 extended and basic calendar and week dates with a time to the second (or,
+    # extended, to the minute, as isoformat(timespec="minutes") writes it and every supported Python read it), 1 to 6
+    # fraction digits, and Z, ±hh:mm or ±hhmm.
+    READ = [("2026-01-02T00:00:00Z", t0()), ("2026-01-02T00:00:00+00:00", t0()), ("2026-01-02T08:00:00+08:00", t0()),
+            ("2026-01-01T19:00:00-05:00", t0()), ("2026-01-02T05:45:00+05:45", t0()),
+            ("2026-01-02T14:00:00+14:00", t0()), ("2026-01-01T12:00:00-12:00", t0()), ("2026-01-02T08:00+08:00", t0()),
+            ("2026-01-02T00:00:00.5Z", t0(500000)), ("2026-01-01T19:00:00.25-05:00", t0(250000)),
+            ("2026-01-02T08:00:00.123+08:00", t0(123000)), ("2026-01-02T08:00:00.000001+08:00", t0(1)),
+            ("2026-01-02T08:00:00.123456+08:00", t0(123456)),
+            ("20260102T000000Z", t0()), ("20260102T000000+0000", t0()), ("20260102T080000+0800", t0()),
+            ("20260101T190000-0500", t0()), ("20260102T080000.5+0800", t0(500000)),
+            ("20260101T190000.123456-0500", t0(123456)),
+            # 2026-W01-1 is 2025-12-29, and 2026 has 53 weeks.
+            ("2026-W01-5T00:00:00Z", t0()), ("2026-W01-5T08:00:00+08:00", t0()), ("2026W015T080000+0800", t0()),
+            ("2026W015T000000.5Z", t0(500000)), ("2026-W01-1T00:00:00Z", dt.datetime(2025, 12, 29, tzinfo=UTC)),
+            ("2026-W53-5T00:00:00Z", dt.datetime(2027, 1, 1, tzinfo=UTC)),
+            ("2024-02-29T12:00:00Z", dt.datetime(2024, 2, 29, 12, tzinfo=UTC))]
+    # Never a time with its zone: no zone; no such date, week, clock time (2026-01-02 has no leap second) or offset; a
+    # malformed offset or fraction; padding or other characters.
+    REFUSED = ["2026-01-02T00:00:00", "20260102T000000", "2026-W01-5T00:00:00", "2026-01-02T00:00:00.5",
+               "2026-01-02T08:00", "2026-01-02", "20260102", "2026-W01-5", "2026-01-02Z", "T00:00:00Z",
+               "2026-02-30T00:00:00Z", "2025-02-29T00:00:00Z", "2026-13-01T00:00:00Z", "2026-00-10T00:00:00Z",
+               "2026-01-00T00:00:00Z", "2026-01-32T00:00:00Z", "20260230T000000Z", "0000-01-01T00:00:00Z",
+               "2026-W00-1T00:00:00Z", "2025-W53-1T00:00:00Z", "2025W531T000000Z", "2026-W54-1T00:00:00Z",
+               "2026-W01-0T00:00:00Z", "2026-W01-8T00:00:00Z",
+               "2026-01-02T25:00:00Z", "2026-01-02T23:60:00Z", "2026-01-02T23:59:60Z", "2026-01-02T23:59:61Z",
+               "2026-01-02T24:00:01Z", "2026-01-02T24:30:00Z", "20260102T250000Z", "20260102T236000Z",
+               "2026-01-02T8:00:00Z", "2026-01-02T08:0:00Z",
+               "2026-01-02T00:00:00+24:00", "2026-01-02T00:00:00+08:60", "20260102T000000+0860",
+               "2026-01-02T00:00:00+05:30:60", "2026-01-02T00:00:00+8:00", "2026-01-02T00:00:00+08:0",
+               "2026-01-02T00:00:00+080", "20260102T000000+08000", "2026-01-02T00:00:00+", "2026-01-02T00:00:00-",
+               "2026-01-02T00:00:00+08:00:", "2026-01-02T00:00:00+08:00Z",
+               "2026-01-02T00:00:00Z+08:00", "2026-01-02T00:00:00ZZ",
+               "2026-01-02T00:00:00.Z", "2026-01-02T00:00:00.+00:00", "20260102T000000.Z", "2026-01-02T00:00:00..5Z",
+               "2026-01-02T00:00:00.5.5Z",
+               " 2026-01-02T00:00:00Z", "2026-01-02T00:00:00Z ", "2026-01-02T00:00:00Z\n", "2026-01-02T00:00:00+00:00\n",
+               "\N{FULLWIDTH DIGIT TWO}026-01-02T00:00:00Z", "2026-01-02T00:00:00.\N{ARABIC-INDIC DIGIT FIVE}Z",
+               "2026-01-02T00:00:00+0\N{ARABIC-INDIC DIGIT EIGHT}:00",
+               "2026-01-02T00:00:00\N{FULLWIDTH LATIN CAPITAL LETTER Z}", "", "Z", "not a time"]
+    # (text, the instant it names if read): spellings the grammar may read or refuse, but alike on every surface and
+    # every Python, and never as another instant (digits past the microsecond are cut off, never rounded up). None: no
+    # one instant to freeze, a fraction of a minute (Python read it as one of a second) or the ends of datetime's range.
+    EITHER = [("2026-01-02 00:00:00Z", t0()), ("2026-01-02 08:00:00+08:00", t0()), ("2026-01-02t00:00:00z", t0()),
+              ("2026-01-02T00:00:00z", t0()), ("2026-01-02X00:00:00Z", t0()), ("2026-01-02T08:00:00 +08:00", t0()),
+              ("2026-01-02T08+08:00", t0()), ("20260102T08+0800", t0()), ("20260102T0800+0800", t0()),
+              ("2026-01-02T08:00:00+08", t0()), ("20260102T080000+08", t0()), ("2026-01-02T00:00:00-00:00", t0()),
+              ("2026-01-02T05:30:15+05:30:15", t0()), ("2026-01-02T23:59:00+23:59", t0()),
+              ("2026-01-01T00:01:00-23:59", t0()), ("2026-01-01T19:00:00\N{MINUS SIGN}05:00", t0()),
+              ("2026-01-02T08:00:00+0800", t0()), ("20260102T080000+08:00", t0()), ("2026-01-02T080000+0800", t0()),
+              ("20260102T08:00:00+08:00", t0()),
+              ("2026-01-02T00:00:00,5Z", t0(500000)), ("20260102T000000,5Z", t0(500000)),
+              ("2026-01-02T00:00:00.1234567Z", t0(123456)), ("2026-01-01T23:59:59.999999999Z", t0(-1)),
+              ("2026-W01T00:00:00Z", dt.datetime(2025, 12, 29, tzinfo=UTC)), ("2026-002T00:00:00Z", t0()),
+              ("2026002T000000Z", t0()), ("2026-01-01T24:00:00Z", t0()),
+              ("2026-01-02T08:00.5+08:00", None), ("0001-01-01T00:00:00Z", None), ("0001-01-01T00:00:00+01:00", None),
+              ("9999-12-31T23:59:59.999999Z", None), ("9999-12-31T23:59:59-01:00", None)]
+    NOT_TEXT = (None, 7, 7.5, True, ["2026-01-02T00:00:00Z"], {"at": "2026-01-02T00:00:00Z"}, b"2026-01-02T00:00:00Z")
+    EXPIRED, MALFORMED = "AUTHOR-EXCEPTION-EXPIRED", "AUTHOR-EXCEPTION-FORMAT"
+    REFUSAL = {"issued_at": (["AUTHOR-PERMIT-WRITE"], "issued-at", None), "delivery": "invalid",
+               "voided_at": (["AUTHOR-PERMIT-FORMAT"], None), "void at delivery": False, "now": EXPIRED,
+               "not_before": (MALFORMED, MALFORMED), "expires_at": (MALFORMED, MALFORMED)}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.managed, cls.approval = policy(), approval("EXC-W-A-1")
+        cls.snapshot = sequence(EXCEPTION_SEQUENCE)["snapshot"]
+        out = gate.issue_permit(writer("engine-beta", run_id="run-b"), {}, cls.managed, "p-1")
+        cls.permit, cls.row = out["permit"], run_row(out)
+
+    def reading(self, text):
+        """What every surface makes of TEXT read as the very instant its windows are drawn around."""
+        return {"issued_at": ([], None, text), "delivery": "verified", "voided_at": ([], []), "void at delivery": True,
+                "now": None, "not_before": (None, self.EXPIRED), "expires_at": (None, self.EXPIRED)}
+
+    def window(self, now, not_before, expires_at):
+        """The primary code (None: admitted) of an exception launch at NOW, approved from NOT_BEFORE to EXPIRES_AT."""
+        item = {**self.approval, "not_before": not_before, "expires_at": expires_at}
+        snapshot = {**self.snapshot, "exceptions": {"version": 1, "approvals": [item], "revoked": []}}
+        return gate.evaluate(writer("engine-alpha", exception_id="EXC-W-A-1", now=now), snapshot, self.managed)["code"]
+
+    def decisions(self, text, instant=T0):
+        """{surface: what it makes of TEXT}, the exception windows drawn tight around INSTANT (None: no window). A
+        request states now as text only, and no ledger line or exception document holds bytes."""
+        out = gate.issue_permit(writer("engine-alpha"), {}, self.managed, "p-9", text)
+        permit = out["permit"]
+        if permit is not None:
+            self.assertEqual(out["permit_sha256"], canonical_sha256(permit))
+        seen = {"issued_at": (out["result"]["codes"], out["result"]["reason"], permit and permit["issued_at"])}
+        if isinstance(text, bytes):
+            return seen
+        restated = {**self.permit, "issued_at": text}
+        row = dict(self.row, launch_permit_sha256=canonical_sha256(restated))
+        seen["delivery"] = gate.permit_evidence(row, [row], [restated], families=FAMILIES)[0]
+        ledger = [self.permit, void_line("p-1", run_id="run-b", voided_at=text)]
+        launch = gate.evaluate(writer("engine-alpha"), {"permits": ledger}, self.managed)
+        seen["voided_at"] = (launch["codes"], launch["authors_before"])
+        seen["void at delivery"] = DeliveryVoidTests.VOIDED in gate.permit_evidence(self.row, [self.row], ledger)[1]
+        if instant is not None:
+            exact, before, after = (utc_text(instant + n * MICRO) for n in (0, -1, 1))
+            if isinstance(text, str):
+                seen["now"] = self.window(text, exact, after)
+            seen["not_before"] = (self.window(exact, text, after), self.window(before, text, after))
+            seen["expires_at"] = (self.window(before, before, text), self.window(exact, before, text))
+        return seen
+
+    def test_supported_forms_are_read_as_their_frozen_instant_everywhere(self):
+        for text, instant in self.READ:
+            with self.subTest(text=text):
+                self.assertEqual(self.decisions(text, instant), self.reading(text))
+
+    def test_anything_else_is_refused_everywhere_without_raising(self):
+        for text in self.REFUSED + list(self.NOT_TEXT):
+            with self.subTest(text=text):
+                seen = self.decisions(text)
+                self.assertEqual(seen, {key: self.REFUSAL[key] for key in seen})
+
+    def test_other_spellings_are_read_alike_everywhere_or_nowhere(self):
+        for text, instant in self.EITHER:
+            with self.subTest(text=text):
+                seen = self.decisions(text, instant)
+                outcomes = (self.reading(text), self.REFUSAL)
+                self.assertIn(seen, [{key: outcome[key] for key in seen} for outcome in outcomes])
+
+    def test_no_decision_rests_on_what_the_running_pythons_fromisoformat_reads(self):
+        bindings = py310_bindings()
+        for text, instant in self.READ + self.EITHER + [(text, T0) for text in self.REFUSED]:
+            with self.subTest(text=text):
+                here = self.decisions(text, instant)
+                with mock.patch.dict(gate.__dict__, bindings):
+                    self.assertEqual(self.decisions(text, instant), here)
+
+    def test_one_instant_in_many_forms_keeps_each_text_and_its_own_digest(self):
+        forms = [text for text, instant in self.READ if instant == T0]
+        outs = [gate.issue_permit(writer("engine-alpha"), {}, self.managed, "p-9", text) for text in forms]
+        self.assertEqual([out["permit"] for out in outs], [{**outs[0]["permit"], "issued_at": text} for text in forms])
+        self.assertEqual(len({out["permit_sha256"] for out in outs}), len(forms))
+        # Bounds compare as instants, never as text: two forms of one instant leave no window, and a start that sorts
+        # after its end as text still opens one.
+        for begin, end in zip(forms, reversed(forms)):
+            with self.subTest(begin=begin, end=end):
+                self.assertEqual(self.window(utc_text(T0), begin, end), self.MALFORMED)
+        self.assertIsNone(self.window("2026-W01-5T08:00:00+08:00", "20260102T000000Z",
+                                      "2026-01-01T19:00:00.000001-05:00"))
+
+    def test_launch_counts_a_permit_line_whatever_its_issuance_time(self):
+        # Launch reads a line by its identity alone (contract section 8): no time, read or refused, adds, removes or
+        # moves an author or a lock.
+        locked = {"state": "locked", "family": "engine-beta"}
+        for text in [text for text, _ in self.READ + self.EITHER] + self.REFUSED + list(self.NOT_TEXT):
+            for label, line in (("issued", {**self.permit, "issued_at": text}),
+                                ("older", permit_line("p-0", issued_at=text))):
+                with self.subTest(text=text, line=label):
+                    result = gate.evaluate(writer("engine-alpha"), {"permits": [line]}, self.managed, "permit")
+                    self.assertEqual((result["codes"], result["authors_before"], result["lock_before"],
+                                      result["warnings"]), (["AUTHOR-LOCK-MISMATCH"], ["engine-beta"], locked, []))
 
 
 class RegistryTrustTests(unittest.TestCase):

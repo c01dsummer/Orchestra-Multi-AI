@@ -150,6 +150,30 @@
                  "lock_before": {"state": "locked", "family": "engine-beta"}}
     },
     {
+      "id": "lock-void-basic-format-time",
+      "covers": ["writer-lock", "permit", "time"],
+      "note": "作废时间用 ISO 8601 基本格式与紧凑偏移写成（20260101T190000-0500，即 2026-01-02T00:00:00Z）：与扩展格式同样是带时区的时间，在每个受支持的 Python 上都照常作废。",
+      "snapshot": {"permits": [
+        {"type": "permit", "permit_id": "p-0", "run_id": "run-0", "work_id": "W-A", "family": "engine-beta", "role": "code",
+         "exception_id": null},
+        {"type": "void", "permit_id": "p-0", "run_id": "run-0", "work_id": "W-A", "reason": "never_started", "entry": "host",
+         "voided_at": "20260101T190000-0500"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": true, "codes": [], "authors_before": [], "lock_before": {"state": "none", "family": null}}
+    },
+    {
+      "id": "lock-void-impossible-week-date",
+      "covers": ["writer-lock", "permit", "time", "fail-closed"],
+      "note": "作废时间是不存在的周日期（2025 年只有 52 周）：不是带时区的时间，这条 void 是损坏行，不作废许可；落在关联集内即拒绝。",
+      "snapshot": {"permits": [
+        {"type": "permit", "permit_id": "p-0", "run_id": "run-0", "work_id": "W-A", "family": "engine-beta", "role": "code",
+         "exception_id": null},
+        {"type": "void", "permit_id": "p-0", "run_id": "run-0", "work_id": "W-A", "reason": "never_started", "entry": "host",
+         "voided_at": "2025-W53-1T00:00:00Z"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-PERMIT-FORMAT"]}
+    },
+    {
       "id": "lock-scope-high-normal-risk",
       "covers": ["writer-lock"],
       "note": "writer_lock_scope=high 时普通风险不按锁拒绝；lock_before 仍如实报告派生结果。",
@@ -1579,6 +1603,59 @@
          "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "review-author"}},
         {"stage": "early", "request": {"engine": "engine-gamma", "role": "review", "work_id": "W-A", "risk": "high"},
          "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "review-high-risk-family"}}
+      ]
+    },
+    {
+      "id": "exception-window-time-forms",
+      "covers": ["exception", "time", "fail-closed"],
+      "note": "例外有效期用基本格式与周日期写成（20260101T080000+0800 至 2026-W01-6T00:00:00Z，即 2026-01-01T00:00:00Z 至 2026-01-03T00:00:00Z）：按时刻比较，与写法无关，起点含、终点不含；当前时间不带时区、日期不存在或偏移无效，都按时间无法证明拒绝。",
+      "snapshot": {
+        "registry": {"high_risk": ["W-A"]},
+        "runs": [{"work_id": "W-A", "engine": "engine-beta", "role": "code", "actual_engine_families": ["engine-beta"], "result": "ok"}],
+        "exceptions": {
+          "version": 1,
+          "approvals": [
+            {"approval_id": "EXC-W-A-TIME", "work_id": "W-A",
+             "linked_ids_sha256": "6f12c60c4403b9cf2c403f029ecf1c59d368855a046c8e2ba2ac3fb9b94a116e",
+             "existing_families": ["engine-beta"], "lock_family": "engine-beta", "new_family": "engine-alpha",
+             "role": "code", "purpose": "work", "input_sha256": "1426e80eb92603664e533fd1bc1af6a8e4008744fa5e3fb32ff0e36a76e5e54a",
+             "not_before": "20260101T080000+0800", "expires_at": "2026-W01-6T00:00:00Z", "max_uses": 1,
+             "approval_source": "fictitious approval record 9",
+             "approval_digest": "2acb8e3f20055baeaa372e34788246ad2aee4831aeabc1d047eb10ec0d5723db",
+             "verified_by": "fictitious maintainer",
+             "acknowledges": ["second_family_becomes_author", "dual_author_blocks_model_review"], "lock_exception": true}
+          ],
+          "revoked": []
+        }
+      },
+      "steps": [
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code",
+                                       "exception_id": "EXC-W-A-TIME", "now": "20260102T000000Z"},
+         "expect": {"allowed": true, "codes": [], "exception_id": "EXC-W-A-TIME"}},
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code",
+                                       "exception_id": "EXC-W-A-TIME", "now": "2026-01-01T00:00:00Z"},
+         "expect": {"allowed": true, "codes": [], "exception_id": "EXC-W-A-TIME"}},
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code",
+                                       "exception_id": "EXC-W-A-TIME", "now": "2026-01-03T07:59:59.5+08:00"},
+         "expect": {"allowed": true, "codes": [], "exception_id": "EXC-W-A-TIME"}},
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code",
+                                       "exception_id": "EXC-W-A-TIME", "now": "2026-01-03T08:00:00+08:00"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-EXCEPTION-EXPIRED", "AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-SECOND-FAMILY"]}},
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code",
+                                       "exception_id": "EXC-W-A-TIME", "now": "2026-01-02T00:00:00"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-EXCEPTION-EXPIRED", "AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-SECOND-FAMILY"]}},
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code",
+                                       "exception_id": "EXC-W-A-TIME", "now": "2026-02-30T00:00:00Z"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-EXCEPTION-EXPIRED", "AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-SECOND-FAMILY"]}},
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code",
+                                       "exception_id": "EXC-W-A-TIME", "now": "2026-01-02T00:00:00+08:60"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-EXCEPTION-EXPIRED", "AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-SECOND-FAMILY"]}},
+        {"stage": "permit", "permit_id": "p-exception-time", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code",
+                                       "exception_id": "EXC-W-A-TIME", "now": "2026-W01-5T08:00:00+08:00",
+                                       "input_sha256": "1426e80eb92603664e533fd1bc1af6a8e4008744fa5e3fb32ff0e36a76e5e54a",
+                                       "run_id": "run-exception-time"},
+         "expect": {"allowed": true, "codes": [], "exception_id": "EXC-W-A-TIME",
+                    "permit": {"exception_id": "EXC-W-A-TIME", "family": "engine-alpha", "authors_before": ["engine-beta"]}}}
       ]
     }
   ]
