@@ -20,13 +20,13 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 | 函数 | 作用 |
 | --- | --- |
 | `evaluate(request, snapshot, policy, stage="early")` | 一次启动的判定；`stage` 为 early（早检，例外不比对提示摘要）或 permit（权威许可的判定，不核对运行标识、许可编号与签发时间） |
-| `issue_permit(request, snapshot, policy, permit_id, at, entry)` | 权威许可的纯计算版本：放行时返回许可记录与 `permit_sha256`，拒绝时返回拒绝审计记录；不写任何文件。判定放行后再按序核对许可行本身，排在全部判定码之后：`run_id` 须为可用编号，否则 `AUTHOR-LAUNCH-DENIED`（reason 为 run-id）；`permit_id` 须为可用编号且未被 `snapshot.permits` 中任一行使用（作废记录、损坏行也算），否则 `AUTHOR-PERMIT-WRITE`（reason 为 permit-id）；`at`（写入 `issued_at`，默认 2026-01-02T00:00:00+00:00）须为带时区的 ISO 8601 时间，否则 `AUTHOR-PERMIT-WRITE`（reason 为 issued-at） |
+| `issue_permit(request, snapshot, policy, permit_id, at, entry)` | 权威许可的纯计算版本：放行时返回许可记录与 `permit_sha256`，拒绝时返回拒绝审计记录；不写任何文件。判定放行后再按序核对许可行本身，排在全部判定码之后：`run_id` 须为可用编号，否则 `AUTHOR-LAUNCH-DENIED`（reason 为 run-id）；`permit_id` 须为可用编号且未被 `snapshot.permits` 中任一行使用（作废记录、损坏行也算），否则 `AUTHOR-PERMIT-WRITE`（reason 为 permit-id）；`at`（按原样写入 `issued_at`，默认 2026-01-02T00:00:00+00:00）须为带时区的时间（见下文），否则 `AUTHOR-PERMIT-WRITE`（reason 为 issued-at） |
 | `permit_evidence(row, rows, records, require=False, outer_run_id=None, families=None)` | 一条运行记录的交付证据结论：verified、invalid、missing 或 legacy，附错误说明。v2 记录的许可须是按当前策略完整签发的许可：字段与契约第八节一致、不缺不多，`policy` 为 author-launch/v2，`risk` 为 normal 或 high，`issued_at` 带时区（启动判定仍把旧许可计作者）；`run_id` 须为可用编号，两侧缺失不算一致；`outer_run_id` 是调用方已核对的外层运行标识，同样须可用。写着该许可编号的每一行先按启动判定的口径读取：给出 `families`（受管策略的家族列表，列表或元组）时许可行的家族须在其中，否则是损坏行，与启动判定相同；省略时任何可用家族名都按许可行读取，唯一性核对更保守；需要读账本时，`families` 不是有效的家族列表（非空、可用编号、不重复、不含 human）即判 invalid。损坏行在核对唯一之前按任务归属处理：`work_id` 可读且是本记录与许可以外的任务时跳过，属于本任务或读不出任务时判失败；格式有效的同编号许可行不论属于哪个任务都只能有一条。许可之后的完整 void：任务与运行标识都与许可相同时作废许可（判失败）；其他任务的是编号冲突（判失败）；同一任务、运行标识不同的不作废许可，但同样判失败 |
 | `run_document(document)` | 逐条核对向量文件，返回每条的编号、是否通过与不符的字段名 |
 
 可用编号：ASCII 字母或数字开头，其后为字母、数字或 `._-`，至多 128 个字符；`work_id`、`permit_id`、`run_id`、例外 id 都用这一语法。
 
-带时区的时间（`at`、`now`、`voided_at`、例外的 `not_before` 与 `expires_at`）：ISO 8601，以 `Z`（UTC）或 `+08:00` 这样的偏移结尾，两种写法在 Python 3.10 及更新版本上都可用。结尾的 `Z` 只在解析时读作 `+00:00`，记录里的原字符串与摘要不变。
+带时区的时间（`at`、`now`、`voided_at`、例外的 `not_before` 与 `expires_at`）只认 [契约](../../routing/AUTHOR-GATE.md) 第二节的一种写法：完整日期（`YYYY-MM-DD`、`YYYYMMDD`、`YYYY-Www-D`、`YYYYWwwD`），`T` 或一个空格，时刻（`hh`、`hh:mm`、`hh:mm:ss`、`hhmm`、`hhmmss`，只有秒可带 `.` 或 `,` 小数），再接 `Z` 或 `±hh`、`±hh:mm`、`±hhmm`，例如 `2026-01-02T00:00:00Z`、`2026-01-02T08:00:00.5+08:00`、`20260102T000000+0000`。签发、交付证据、作废与例外有效期共用模块常量 `INSTANT` 这一个语法；时刻由捕获的数字经 `date`、`date.fromisocalendar`、`timezone` 与 `datetime` 构造，不调用 `datetime.fromisoformat`。后者在 3.10、3.11、3.12 上接受的写法各不相同，3.12 还会把 `+05:99` 读作 `+06:39`、把缺日的周日期读作周一；改用固定语法后，Python 3.10 及更新版本的判定一致，读出的时刻也相同。小数秒逐位精确比较，比微秒更细的位也算。不合这一写法，或日期、时刻、偏移不存在，即为无效时间。原字符串只在判定时解析，记录、摘要与输出都用原样。
 
 入参不会被修改。所有拒绝都带固定诊断码，异常输入一律默拒，不抛出异常（`stage` 取值非法除外，那是调用方错误）。
 
@@ -79,7 +79,7 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 
 `evaluate` 返回 `allowed`、`code`（主码）、`codes`、`reason`、`missing_approval`、`purpose`、`affects_lock`（放行的非复审启动为 true）、`exception_id`、`work_id`、`engine`、`role`、`risk`、`linked_ids`、`authors_before`、`lock_before` 与 `warnings`（关联集外被跳过的坏历史）。
 
-`AUTHOR-LAUNCH-DENIED` 的 `reason` 取值：request、snapshot、risk-required、risk-conflict、risk-invalid、review-ack、review-high-risk-family、review-author、review-no-author、review-pairing、human-author-untrusted、adhoc-identity、adhoc-role、ack、run-id（只由 `issue_permit` 给出），以及形状检查没有预见的异常输入 unexpected（同样默拒）。`AUTHOR-PERMIT-WRITE` 的 `reason` 为 permit-id 时指拟用的许可编号无效或已被占用，为 issued-at 时指签发时间不是带时区的 ISO 8601 时间，写入不可用时为 null。`PROBE-ISOLATION-CWD` 的 `reason` 指出未通过的核查项，`PROBE-PURPOSE-CONFLICT` 的 `reason` 指出矛盾类型。
+`AUTHOR-LAUNCH-DENIED` 的 `reason` 取值：request、snapshot、risk-required、risk-conflict、risk-invalid、review-ack、review-high-risk-family、review-author、review-no-author、review-pairing、human-author-untrusted、adhoc-identity、adhoc-role、ack、run-id（只由 `issue_permit` 给出），以及形状检查没有预见的异常输入 unexpected（同样默拒）。`AUTHOR-PERMIT-WRITE` 的 `reason` 为 permit-id 时指拟用的许可编号无效或已被占用，为 issued-at 时指签发时间不是带时区的时间（契约第二节的写法），写入不可用时为 null。`PROBE-ISOLATION-CWD` 的 `reason` 指出未通过的核查项，`PROBE-PURPOSE-CONFLICT` 的 `reason` 指出矛盾类型。
 
 ## 向量格式
 

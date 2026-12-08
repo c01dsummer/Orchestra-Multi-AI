@@ -59,6 +59,20 @@ REGISTRY_FIELDS = ("high_risk", "parents", "authors", "writer_locks")
 CWD_FIELDS = ("absolute", "real_directory", "owned_by_caller", "mode", "empty", "names_on_path")
 HOME_FIELDS = ("instruction_files_present", "entry_masks_home")
 DEFAULT_AT = "2026-01-02T00:00:00+00:00"
+# A time with its zone (contract section 2), the one spelling of issued_at, voided_at, now, not_before and expires_at:
+# a complete date (calendar, or week date with its day), T or one space, the clock to the hour, minute or second (only
+# the second takes a decimal fraction, after a point or a comma), then Z or an offset in hours and minutes. Date, clock
+# and offset are each extended or basic, consistently within the part. ASCII digits; T, W and Z upper case.
+INSTANT = re.compile(r"""
+    (?P<year>[0-9]{4})
+    (?: (?P<dash>-?) (?P<month>[0-9]{2}) (?P=dash) (?P<day>[0-9]{2})               # 2026-01-02, 20260102
+      | (?P<week_dash>-?) W (?P<week>[0-9]{2}) (?P=week_dash) (?P<weekday>[1-7]) )  # 2026-W01-5, 2026W015
+    [T\x20]
+    (?P<hour>[0-9]{2})
+    (?: (?P<colon>:?) (?P<minute>[0-9]{2})                                          # 08:00, 0800
+        (?: (?P=colon) (?P<second>[0-9]{2}) (?: [.,] (?P<fraction>[0-9]+) )? )? )?  # 08:00:00.5, 080000,5
+    (?: Z | (?P<sign>[+-]) (?P<offset_hour>[01][0-9]|2[0-3]) (?: :? (?P<offset_minute>[0-5][0-9]) )? )
+    """, re.ASCII | re.VERBOSE)
 
 
 class _Refusal(Exception):
@@ -462,14 +476,25 @@ def linked_ids_sha256(ids):
 
 
 def _instant(value):
-    # A terminal Z (UTC) reads as +00:00 for parsing only, as Python 3.11 and newer read it and 3.10 does not; the
-    # value itself, as recorded and digested, is never changed.
-    try:
-        text = value[:-1] + "+00:00" if isinstance(value, str) and value.endswith("Z") else value
-        at = dt.datetime.fromisoformat(text) if isinstance(text, str) else None
-    except ValueError:
+    """The instant a time with its zone names, or None: VALUE must be spelled as INSTANT and name a real date, clock
+    time and offset. Issuance, delivery, voids and exception windows all read times here, alike on every supported
+    Python: the instant is built from the captured numbers by date, date.fromisocalendar, timezone and datetime, never
+    by datetime.fromisoformat, whose accepted spellings differ between 3.10, 3.11 and 3.12. It orders instants
+    exactly, every fractional digit written included: (the zoned whole second, the fraction's digits without trailing
+    zeros), never rounded or truncated. VALUE itself, as recorded and digested, is never changed."""
+    match = INSTANT.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
         return None
-    return at if at is not None and at.tzinfo is not None else None
+    number = lambda group: int(match[group] or 0)
+    offset = dt.timedelta(hours=number("offset_hour"), minutes=number("offset_minute"))
+    try:
+        day = (dt.date.fromisocalendar(number("year"), number("week"), number("weekday")) if match["week"]
+               else dt.date(number("year"), number("month"), number("day")))
+        at = dt.datetime(day.year, day.month, day.day, number("hour"), number("minute"), number("second"),
+                         tzinfo=dt.timezone(-offset if match["sign"] == "-" else offset))
+    except (OverflowError, ValueError):
+        return None
+    return at, (match["fraction"] or "").rstrip("0")
 
 
 def _single_line(value):
@@ -679,9 +704,9 @@ def issue_permit(request, snapshot, policy, permit_id, at=DEFAULT_AT, entry="hos
     """The authoritative check as one pure step: {result, permit, permit_sha256, refusal, audit_written}.
 
     The permit-stage decision comes first; only then is the line itself checked (_unissuable), so no earlier
-    code changes. AT is the issuance time, ISO 8601 with its zone. A real wrapper does this under its global launch
-    lock, appends the permit as one line and syncs it to disk before any model process starts. Here nothing is
-    written; the caller decides what to keep."""
+    code changes. AT is the issuance time, a time with its zone (INSTANT), recorded as given. A real wrapper does
+    this under its global launch lock, appends the permit as one line and syncs it to disk before any model process
+    starts. Here nothing is written; the caller decides what to keep."""
     result = evaluate(request, snapshot, policy, stage="permit")
     unissuable = _unissuable(request, snapshot, permit_id, at) if result["allowed"] else None
     if unissuable:
