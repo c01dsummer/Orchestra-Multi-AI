@@ -80,7 +80,7 @@
 9. 引用例外时先核对例外（第七节）。例外不可用时，例外码为主码，其余硬判定码随后。
 10. 硬判定（下方伪代码）。
 11. 要求知情声明的正式任务，声明须逐字等于 `〈任务编号〉:〈家族〉:〈角色〉`。声明排在硬判定之后，不解除任何拒绝。
-12. 权威许可阶段（复审许可也一样）：写许可失败 `AUTHOR-PERMIT-WRITE`。随后按序核对许可行本身：没有可用的运行标识（第八节）为 `AUTHOR-LAUNCH-DENIED`；拟用的 `permit_id` 不合编号语法，或已被账本中任一行使用（作废记录、损坏行也算），为 `AUTHOR-PERMIT-WRITE`，追加后不会出现编号冲突；签发时间 `issued_at` 不是带时区的时间（第二节），也是 `AUTHOR-PERMIT-WRITE`。早检不要求运行标识。
+12. 权威许可阶段（复审许可也一样）：写许可失败 `AUTHOR-PERMIT-WRITE`。随后按序核对许可行本身：没有可用的运行标识（第八节）为 `AUTHOR-LAUNCH-DENIED`；拟用的 `permit_id` 不合编号语法，或已被账本中任一行使用（作废记录、损坏行也算），为 `AUTHOR-PERMIT-WRITE`，追加后不会出现编号冲突；签发时间 `issued_at` 不是带时区的时间（第二节），也是 `AUTHOR-PERMIT-WRITE`；最后，许可行写不成规范 JSON 的 UTF-8 字节（第八节「许可摘要」，例如入口标签、凭据档位标签或模型名含孤立代理字符，或含 NaN、无穷大），同样是 `AUTHOR-PERMIT-WRITE`：不签许可、没有摘要、不占锁、不消费例外，也不改写成写得出的内容再签。早检不要求运行标识。
 
 ```text
 lock = 写方锁(A, 受管登记的写方锁)                  # none | locked(家族) | conflict | unknown
@@ -116,7 +116,7 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 | `AUTHOR-LAUNCH-DUAL-EXISTING` | 高风险关联集已有成对两家作者，且本次不是原写家续写 | 原写家：核实后经批准，在本任务或经受管 parents 连到它的编号上登记写方锁（没有任何登记时同时报 `AUTHOR-LOCK-UNKNOWN`），且受信作者中有它，即可续写，不需要例外（第五节）；其他家族不能借登记接手，只能在登记后另用带 `lock_exception` 的受管例外（未登记时例外不可用）；之后都不恢复模型复审 |
 | `AUTHOR-LAUNCH-SECOND-FAMILY` | 本次启动会让第二家成为高风险作者 | 受管例外；scope 为 all 时通常同时报 `AUTHOR-LOCK-MISMATCH`，须带 `lock_exception`；之后仍不恢复模型复审 |
 | `AUTHOR-LOCK-BUSY` | 全局启动锁在有限等待内取不到 | 不可解除；稍后用同一身份重试 |
-| `AUTHOR-PERMIT-READ`、`AUTHOR-PERMIT-WRITE`、`AUTHOR-PERMIT-FORMAT` | 许可账本或锁读不了、写不进（含拟用的许可编号无效或已被占用、签发时间不是带时区的时间）或格式坏 | 不可解除；修复状态、换用未占用的许可编号或改用第二节写法的签发时间后，用同一身份重试 |
+| `AUTHOR-PERMIT-READ`、`AUTHOR-PERMIT-WRITE`、`AUTHOR-PERMIT-FORMAT` | 许可账本或锁读不了、写不进（含拟用的许可编号无效或已被占用、签发时间不是带时区的时间、许可行写不成规范 JSON）或格式坏 | 不可解除；修复状态、换用未占用的许可编号、改用第二节写法的签发时间，或改正写不成规范 JSON 的值后，用同一身份重试 |
 | `AUTHOR-PERMIT-MISSING` | 隔离入口内层没有宿主封存的许可 | 不可解除；只能经宿主入口启动 |
 | `AUTHOR-POLICY` | 受管策略缺失、版本不符或无效 | 修复受管策略 |
 | `AUTHOR-SOURCE-REGISTRY-READ`、`AUTHOR-SOURCE-REGISTRY-FORMAT`、`AUTHOR-SOURCE-REGISTRY-ENTRY`、`AUTHOR-SOURCE-RELATIONS` | 登记读不了、结构坏，或关联集内的作者、写方锁、parents 关系无效 | 人工核对来源，不自动修复 |
@@ -201,7 +201,7 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 - **作废记录**：`type` 为 void，另有且只有 `permit_id`、`run_id`（那次从未启动的运行的标识）、`work_id`，三者都是可用编号；`reason`（固定为 never_started）；`entry`（写入作废记录的入口标签，非空单行）；`voided_at`（带时区的作废时间）。字段不全、有多余字段、取值不合上述格式或 `reason` 不是 never_started 的 void 是损坏行，不作废任何许可。`permit_id` 在账本内唯一；编号冲突按第四节第 5 步处理。
 - **作废的归属**：完整的 void 只作废在它之前出现的第一条同 id 许可，并且须同时满足：`work_id` 与该许可相同；该许可带可用的 `run_id`，且与 void 的 `run_id` 相同。`work_id` 不同是编号冲突（第四节第 5 步）；`work_id` 相同而 `run_id` 不同，或许可没有可用的 `run_id`，void 不作废它，许可照旧计作者、占锁，这样的 void 既不是编号冲突也不是损坏行。许可之前的同 id void 不作废任何许可。
 - **旧许可读回**：启动判定读账本时不要求许可行带 `run_id` 或本表其余的签发字段（至少有 `type`、`permit_id`、`work_id`、`family`、`role`、`exception_id`，不得有表外字段），也不核对 `policy`、`risk` 与 `issued_at`；此前签发的许可照样计作者、占锁、消费例外。没有可用 `run_id` 的旧许可不会被任何 void 作废，不猜它的运行标识。运行标识、取值为 normal 或 high 的 `risk`、带时区的签发时间与完整字段只约束新签发的许可与 v2 交付证据：旧许可仍算作者，但不能证明 v2 运行记录（第十节）。
-- **许可摘要** `permit_sha256`：许可记录规范 JSON（键排序、无多余空格、保留 UTF-8）的 SHA-256。运行记录写入 `launch_permit_id`、`launch_permit_sha256`，另带 `author_launch_policy`（值为 author-launch/v2）与 `purpose`。
+- **许可摘要** `permit_sha256`：许可记录规范 JSON 的 UTF-8 字节的 SHA-256，签发与交付证据用同一写法。规范 JSON 是严格 JSON：值只有对象（键都是字符串）、数组、字符串、有限数（没有 NaN、Infinity）、true、false 与 null；键按字符码位升序，无多余空白，非 ASCII 字符原样写成 UTF-8、不转义；字符串须能写成 UTF-8（不含孤立代理字符）。合乎这些条件的许可，字节与此前相同。写不成的许可没有摘要：签发时拒绝（第四节第 12 步），交付时判失败（第十节），不经转义、替换、丢弃或把键改写成字符串后另取摘要。关联集摘要的编号同样须是严格 JSON，字节写法不变。运行记录写入 `launch_permit_id`、`launch_permit_sha256`，另带 `author_launch_policy`（值为 author-launch/v2）与 `purpose`。
 - **只读核查**（可选）：列出没有运行结果、也未作废的许可，供负责人核对；只读，不修改。
 
 ## 九、拒绝审计
@@ -209,6 +209,7 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 每次拒绝向拒绝审计文件（与许可账本、运行记录分开）追加一行：`ts`、`entry`、`run_id`、`work_id`、`engine`、`role`、`risk`、`linked_ids`、`authors_before`、`lock_before`、`code`、`codes`、`exception_id`。
 
 - 不含提示内容或来源内容。
+- 审计行同样是严格 JSON 的 UTF-8（第八节「许可摘要」）：调用方给的值（入口标签、时间、运行标识、例外 id 等）写不成时，该字段记 null，不改写，拒绝照常审计。
 - 拒绝不写运行记录、不计作者、不留额度预占。
 - 审计写不进去时仍然拒绝，并在错误输出中提示审计失败。沙箱内层不写审计。
 
@@ -218,7 +219,7 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 
 - 许可在同一许可账本中存在且唯一，`launch_permit_sha256` 等于许可摘要。写着该许可编号的每一行先按启动判定的格式读取，其中的损坏行先按本节最后一条的任务归属处理，跳过的不计入；之后格式有效的同编号许可行不论属于哪个任务都只能有一条。交付检查没有受管策略快照：调用方持有受管策略的家族列表时可一并传入，许可行的 `family` 须在其中，否则与启动判定一样按损坏行处理；不传时任何可用家族名都按许可行读取，唯一性核对因此更保守；
 - 许可行是按第八节完整签发的当前许可：字段与第八节表格一致、不缺不多，`policy` 为 author-launch/v2，`risk` 为 normal 或 high，`issued_at` 是带时区的时间（启动判定仍把旧许可计作者，见第八节「旧许可读回」）；`work_id`、`engine`（对应许可的 `family`）、`role` 一致；运行记录的 `run_id` 须可用，并与许可的 `run_id` 一致，或隔离入口经可核对的记录对应到外层许可（外层运行标识同样须可用）。缺失值与缺失值不算一致；
-- 许可行的 `linked_ids_sha256` 是 64 位小写十六进制（第八节）；许可内容写不成规范 JSON 的 UTF-8 字节（例如含孤立代理字符，或 JSON 没有对应写法的值）时没有许可摘要，判失败；
+- 许可行的 `linked_ids_sha256` 是 64 位小写十六进制（第八节）；许可内容写不成规范 JSON 的 UTF-8 字节（例如含孤立代理字符、NaN 或无穷大、不是字符串的键，或 JSON 没有对应写法的值）时没有许可摘要，判失败，与签发同一写法（第八节「许可摘要」）；
 - 同一许可只被一条运行记录引用；
 - 许可未被作废，与启动判定同一口径（第八节「作废的归属」）：许可之后、字段齐全、`work_id` 与 `run_id` 都与许可相同的 void 作废它（作废了却有运行记录，视为矛盾）；许可之后属于其他任务的同 id void 是编号冲突，按许可不唯一处理；许可之后同一任务、`run_id` 不是许可运行标识的 void 不作废许可，但让许可属于哪次运行存疑，交付检查同样判失败；
 - `actual_engine_families` 恰为 `[许可家族]`；
@@ -235,7 +236,7 @@ python3 -B tools/author-gate-reference/author_gate.py examples/author-gate/vecto
 python3 -B -m unittest discover -s tools/author-gate-reference -v
 ```
 
-- `evaluate(request, snapshot, policy, stage)` 返回判定、全部码、`missing_approval`、用途、关联集与作者等事实；`stage` 为 early 或 permit。`issue_permit(...)` 是权威许可的纯计算版本，含第四节第 12 步对许可行本身的核对，返回许可记录与摘要，或拒绝审计记录；`evaluate(..., stage="permit")` 只给判定，自行写许可的调用方须同样核对运行标识、许可编号与签发时间。`permit_evidence(...)` 给出交付证据结论，可选的 `families` 传入受管策略的家族列表。输入输出字段见 [组件说明](../tools/author-gate-reference/README.md)。
+- `evaluate(request, snapshot, policy, stage)` 返回判定、全部码、`missing_approval`、用途、关联集与作者等事实；`stage` 为 early 或 permit。`issue_permit(...)` 是权威许可的纯计算版本，含第四节第 12 步对许可行本身的核对，返回许可记录与摘要，或拒绝审计记录；`evaluate(..., stage="permit")` 只给判定，自行写许可的调用方须同样核对运行标识、许可编号、签发时间，以及许可行能否写成规范 JSON。`permit_evidence(...)` 给出交付证据结论，可选的 `families` 传入受管策略的家族列表。输入输出字段见 [组件说明](../tools/author-gate-reference/README.md)。
 - 参考判定只按调用方给出的快照与观测计算（例如目录权限、用户级指令是否存在），不核实观测真伪，也不提供锁和落盘。
 - 向量分单条向量与串行序列。序列中权威许可按顺序写入，只模拟锁内串行；真实并发、崩溃和落盘须在私有执行器里用多进程测试。
 - 私有执行器不应导入本仓库代码；用同构测试对照这些向量保证语义一致。两者不一致时须修正其一，不能用参考判定通过代替执行器测试。

@@ -490,10 +490,44 @@ def launch_decision(engine, role, risk, model, harness, authors, registered, pol
     return {"allowed": not codes, "codes": codes, "lock": lock}
 
 
+# ---- canonical JSON -------------------------------------------------------------------------------------------
+def _string_keys(value):
+    """Whether every object key in VALUE is a string. JSON would write any other key as a string: the bytes would name
+    another value, and an object keyed by numbers would not even sort as its own line read back does."""
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _string_keys(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return all(_string_keys(item) for item in value)
+    return True
+
+
+def _canonical(value):
+    """VALUE's canonical JSON as UTF-8 bytes (contract section 8): keys sorted, no whitespace, non-ASCII kept. Strict
+    JSON only: a key that is not a string, a number JSON has no form for (NaN, an infinity), a type outside JSON or a
+    string UTF-8 cannot carry (a lone surrogate) raises TypeError or ValueError (RecursionError when nested past the
+    limit), never coerced into the bytes of some other value. A JSON value keeps the bytes it always had."""
+    if not _string_keys(value):
+        raise TypeError("keys must be strings")
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8")
+
+
+def _representable(value):
+    try:
+        _canonical(value)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return True
+
+
 # ---- managed exceptions ---------------------------------------------------------------------------------------
 def linked_ids_sha256(ids):
-    """The digest a permit and an exception approval name the linked task set by."""
-    return hashlib.sha256(json.dumps(sorted(ids)).encode()).hexdigest()
+    """The digest a permit and an exception approval name the linked task set by: the ids sorted, as a JSON array in
+    its default spelling (ASCII escapes, ", " between items), bytes kept as they were. The ids must be strict JSON as a
+    permit is (_canonical); any other value raises instead of having a digest."""
+    ids = sorted(ids)
+    _canonical(ids)
+    return hashlib.sha256(json.dumps(ids).encode()).hexdigest()
 
 
 def _instant(value):
@@ -693,32 +727,41 @@ def evaluate(request, snapshot, policy, stage="early"):
 
 # ---- records --------------------------------------------------------------------------------------------------
 def permit_sha256(record):
-    """The digest of a permit's canonical JSON (keys sorted, no spaces, UTF-8 kept)."""
-    canonical = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    """The SHA-256 of a permit's canonical JSON (_canonical), alike at issuance and delivery. A record that is not
+    strict JSON, or not UTF-8, raises TypeError or ValueError: it has no digest, never one over a lenient encoding."""
+    return hashlib.sha256(_canonical(record)).hexdigest()
 
 
 def refusal_record(request, result, at, entry):
-    """The refusal audit record: identities, families and codes only, never a prompt or source content."""
+    """The refusal audit record: identities, families and codes only, never a prompt or source content. Each field is
+    representable as canonical JSON, so the line can always be written: a value the caller gave that is not (an entry
+    or time with a lone surrogate, a non-finite number, a type outside JSON) is recorded as null, as a run id that is
+    not a string already is; nothing is rewritten into another value."""
     request = request if isinstance(request, dict) else {}
     run_id, exception_id = request.get("run_id"), request.get("exception_id")
-    return {"ts": at, "entry": entry, "run_id": run_id if isinstance(run_id, str) else None,
-            "work_id": result["work_id"], "engine": result["engine"], "role": result["role"],
-            "risk": result["risk"], "linked_ids": result["linked_ids"], "authors_before": result["authors_before"],
-            "lock_before": result["lock_before"], "code": result["code"], "codes": result["codes"],
-            "exception_id": exception_id if isinstance(exception_id, str) else None}
+    record = {"ts": at, "entry": entry, "run_id": run_id if isinstance(run_id, str) else None,
+              "work_id": result["work_id"], "engine": result["engine"], "role": result["role"],
+              "risk": result["risk"], "linked_ids": result["linked_ids"], "authors_before": result["authors_before"],
+              "lock_before": result["lock_before"], "code": result["code"], "codes": result["codes"],
+              "exception_id": exception_id if isinstance(exception_id, str) else None}
+    return {key: value if _representable(value) else None for key, value in record.items()}
 
 
-def _unissuable(request, snapshot, permit_id, at):
-    """(code, reason) when an admitted launch still cannot have this permit line, else None: the line names the
+def _unissuable(request, snapshot, permit_id, at, record):
+    """(code, reason) when an admitted launch still cannot have this permit RECORD, else None: the line names the
     actual run by a usable id (the outer run, for an isolated entry), its proposed id is one no ledger line holds
-    yet, damaged lines and voids included, so appending it cannot collide, and its issuance time carries a zone."""
+    yet, damaged lines and voids included, so appending it cannot collide, its issuance time carries a zone, and,
+    checked last, it has canonical JSON (_canonical): the one form it is written and digested in, issued and
+    delivered alike. A value only the caller gives (entry, auth_resolved, model) may be what strict JSON as UTF-8
+    cannot carry; such a line is never rewritten into one that can."""
     if not _name(request.get("run_id")):
         return DENIED, "run-id"
     if not _name(permit_id) or any(r.get("permit_id") == permit_id for r in snapshot.get("permits", [])):
         return "AUTHOR-PERMIT-WRITE", "permit-id"
     if _instant(at) is None:
         return "AUTHOR-PERMIT-WRITE", "issued-at"
+    if not _representable(record):
+        return "AUTHOR-PERMIT-WRITE", "encoding"
     return None
 
 
@@ -730,7 +773,15 @@ def issue_permit(request, snapshot, policy, permit_id, at=DEFAULT_AT, entry="hos
     this under its global launch lock, appends the permit as one line and syncs it to disk before any model process
     starts. Here nothing is written; the caller decides what to keep."""
     result = evaluate(request, snapshot, policy, stage="permit")
-    unissuable = _unissuable(request, snapshot, permit_id, at) if result["allowed"] else None
+    record = None
+    if result["allowed"]:
+        record = {"type": "permit", "permit_id": permit_id, "run_id": request.get("run_id"),
+                  "work_id": result["work_id"], "linked_ids_sha256": linked_ids_sha256(result["linked_ids"]),
+                  "authors_before": result["authors_before"], "lock_before": result["lock_before"],
+                  "family": result["engine"], "role": result["role"], "risk": result["risk"],
+                  "auth_resolved": request.get("auth_resolved"), "model": request.get("model") or None,
+                  "policy": POLICY, "exception_id": result["exception_id"], "entry": entry, "issued_at": at}
+    unissuable = _unissuable(request, snapshot, permit_id, at, record) if result["allowed"] else None
     if unissuable:
         # Refused at the last step: the facts stand, no approval is consumed and no lock is taken.
         code, reason = unissuable
@@ -741,12 +792,6 @@ def issue_permit(request, snapshot, policy, permit_id, at=DEFAULT_AT, entry="hos
         written = not (isinstance(unavailable, list) and "refusal_audit" in unavailable)
         return {"result": result, "permit": None, "permit_sha256": None,
                 "refusal": refusal_record(request, result, at, entry), "audit_written": written}
-    record = {"type": "permit", "permit_id": permit_id, "run_id": request.get("run_id"),
-              "work_id": result["work_id"], "linked_ids_sha256": linked_ids_sha256(result["linked_ids"]),
-              "authors_before": result["authors_before"], "lock_before": result["lock_before"],
-              "family": result["engine"], "role": result["role"], "risk": result["risk"],
-              "auth_resolved": request.get("auth_resolved"), "model": request.get("model") or None,
-              "policy": POLICY, "exception_id": result["exception_id"], "entry": entry, "issued_at": at}
     return {"result": result, "permit": record, "permit_sha256": permit_sha256(record), "refusal": None,
             "audit_written": None}
 
@@ -811,8 +856,8 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None, famili
     try:
         digest = permit_sha256(permit)
     except (TypeError, ValueError, RecursionError):
-        # Content its canonical JSON cannot carry as UTF-8 (a lone surrogate, a value JSON has no form for) has no
-        # digest, so nothing it could be compared with proves the run.
+        # A line its canonical JSON cannot carry as UTF-8 (a lone surrogate, a non-finite number, a key that is not a
+        # string, a value JSON has no form for) has no digest, so nothing it could be compared with proves the run.
         digest = None
     if digest is None:
         errors.append("launch permit not encodable")

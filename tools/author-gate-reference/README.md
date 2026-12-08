@@ -19,14 +19,16 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 
 | 函数 | 作用 |
 | --- | --- |
-| `evaluate(request, snapshot, policy, stage="early")` | 一次启动的判定；`stage` 为 early（早检，例外不比对提示摘要）或 permit（权威许可的判定，不核对运行标识、许可编号与签发时间） |
-| `issue_permit(request, snapshot, policy, permit_id, at, entry)` | 权威许可的纯计算版本：放行时返回许可记录与 `permit_sha256`，拒绝时返回拒绝审计记录；不写任何文件。判定放行后再按序核对许可行本身，排在全部判定码之后：`run_id` 须为可用编号，否则 `AUTHOR-LAUNCH-DENIED`（reason 为 run-id）；`permit_id` 须为可用编号且未被 `snapshot.permits` 中任一行使用（作废记录、损坏行也算），否则 `AUTHOR-PERMIT-WRITE`（reason 为 permit-id）；`at`（按原样写入 `issued_at`，默认 2026-01-02T00:00:00+00:00）须为带时区的时间（见下文），否则 `AUTHOR-PERMIT-WRITE`（reason 为 issued-at） |
-| `permit_evidence(row, rows, records, require=False, outer_run_id=None, families=None)` | 一条运行记录的交付证据结论：verified、invalid、missing 或 legacy，附错误说明。v2 记录的许可须是按当前策略完整签发的许可：字段与契约第八节一致、不缺不多，`policy` 为 author-launch/v2，`risk` 为 normal 或 high，`linked_ids_sha256` 为 64 位小写十六进制，`issued_at` 带时区（启动判定仍把旧许可计作者）；许可内容写不成规范 JSON 的 UTF-8 字节（如含孤立代理字符）时判 invalid（launch permit not encodable），不抛出异常；`run_id` 须为可用编号，两侧缺失不算一致；`outer_run_id` 是调用方已核对的外层运行标识，同样须可用。写着该许可编号的每一行先按启动判定的口径读取：给出 `families`（受管策略的家族列表，列表或元组）时许可行的家族须在其中，否则是损坏行，与启动判定相同；省略时任何可用家族名都按许可行读取，唯一性核对更保守；需要读账本时，`families` 不是有效的家族列表（非空、可用编号、不重复、不含 human）即判 invalid。损坏行在核对唯一之前按任务归属处理：`work_id` 可读且是本记录与许可以外的任务时跳过，属于本任务或读不出任务时判失败；格式有效的同编号许可行不论属于哪个任务都只能有一条。许可之后的完整 void：任务与运行标识都与许可相同时作废许可（判失败）；其他任务的是编号冲突（判失败）；同一任务、运行标识不同的不作废许可，但同样判失败 |
+| `evaluate(request, snapshot, policy, stage="early")` | 一次启动的判定；`stage` 为 early（早检，例外不比对提示摘要）或 permit（权威许可的判定，不核对运行标识、许可编号、签发时间与规范 JSON） |
+| `issue_permit(request, snapshot, policy, permit_id, at, entry)` | 权威许可的纯计算版本：放行时返回许可记录与 `permit_sha256`，拒绝时返回拒绝审计记录；不写任何文件。判定放行后再按序核对许可行本身，排在全部判定码之后：`run_id` 须为可用编号，否则 `AUTHOR-LAUNCH-DENIED`（reason 为 run-id）；`permit_id` 须为可用编号且未被 `snapshot.permits` 中任一行使用（作废记录、损坏行也算），否则 `AUTHOR-PERMIT-WRITE`（reason 为 permit-id）；`at`（按原样写入 `issued_at`，默认 2026-01-02T00:00:00+00:00）须为带时区的时间（见下文），否则 `AUTHOR-PERMIT-WRITE`（reason 为 issued-at）；最后许可行须能写成规范 JSON（见下文），否则 `AUTHOR-PERMIT-WRITE`（reason 为 encoding），例如 `entry`、`auth_resolved` 或 `model` 含孤立代理字符，或 `entry` 含 NaN、无穷大、不是字符串的键：不返回许可与摘要，不占锁、不消费例外，不抛出异常。拒绝审计记录中写不成规范 JSON 的字段（如这样的 `entry` 或 `at`）记 null |
+| `permit_evidence(row, rows, records, require=False, outer_run_id=None, families=None)` | 一条运行记录的交付证据结论：verified、invalid、missing 或 legacy，附错误说明。v2 记录的许可须是按当前策略完整签发的许可：字段与契约第八节一致、不缺不多，`policy` 为 author-launch/v2，`risk` 为 normal 或 high，`linked_ids_sha256` 为 64 位小写十六进制，`issued_at` 带时区（启动判定仍把旧许可计作者）；许可内容写不成规范 JSON 的 UTF-8 字节（如含孤立代理字符、NaN 或无穷大、不是字符串的键）时判 invalid（launch permit not encodable），不抛出异常；`run_id` 须为可用编号，两侧缺失不算一致；`outer_run_id` 是调用方已核对的外层运行标识，同样须可用。写着该许可编号的每一行先按启动判定的口径读取：给出 `families`（受管策略的家族列表，列表或元组）时许可行的家族须在其中，否则是损坏行，与启动判定相同；省略时任何可用家族名都按许可行读取，唯一性核对更保守；需要读账本时，`families` 不是有效的家族列表（非空、可用编号、不重复、不含 human）即判 invalid。损坏行在核对唯一之前按任务归属处理：`work_id` 可读且是本记录与许可以外的任务时跳过，属于本任务或读不出任务时判失败；格式有效的同编号许可行不论属于哪个任务都只能有一条。许可之后的完整 void：任务与运行标识都与许可相同时作废许可（判失败）；其他任务的是编号冲突（判失败）；同一任务、运行标识不同的不作废许可，但同样判失败 |
 | `run_document(document)` | 逐条核对向量文件，返回每条的编号、是否通过与不符的字段名 |
 
 可用编号：ASCII 字母或数字开头，其后为字母、数字或 `._-`，至多 128 个字符；`work_id`、`permit_id`、`run_id`、例外 id 都用这一语法。
 
 带时区的时间（`at`、`now`、`voided_at`、例外的 `not_before` 与 `expires_at`）只认 [契约](../../routing/AUTHOR-GATE.md) 第二节的一种写法：完整日期（`YYYY-MM-DD`、`YYYYMMDD`、`YYYY-Www-D`、`YYYYWwwD`），`T` 或一个空格，时刻（`hh`、`hh:mm`、`hh:mm:ss`、`hhmm`、`hhmmss`，只有秒可带 `.` 或 `,` 小数），再接 `Z` 或 `±hh`、`±hh:mm`、`±hhmm`，例如 `2026-01-02T00:00:00Z`、`2026-01-02T08:00:00.5+08:00`、`20260102T000000+0000`。签发、交付证据、作废与例外有效期共用模块常量 `INSTANT` 这一个语法；时刻由捕获的数字经 `date`、`date.fromisocalendar`、`timezone` 与 `datetime` 构造，不调用 `datetime.fromisoformat`。后者在 3.10、3.11、3.12 上接受的写法各不相同，3.12 还会把 `+05:99` 读作 `+06:39`、把缺日的周日期读作周一；改用固定语法后，Python 3.10 及更新版本的判定一致，读出的时刻也相同。小数秒精确到微秒：取前六位，不足六位补 0，不舍入，更细的位不影响时刻（`.1234567` 与 `.123456` 是同一时刻），与此前在 Python 3.11 及更新版本上读出的时刻相同。不合这一写法，或日期、时刻、偏移不存在，即为无效时间。原字符串只在判定时解析，记录、摘要与输出都用原样。
+
+规范 JSON（[契约](../../routing/AUTHOR-GATE.md) 第八节「许可摘要」）：签发与交付证据共用同一个编码，许可摘要 `permit_sha256(record)` 是它的 SHA-256。只接受严格 JSON：键都须是字符串（`json` 会把其他键改写成字符串，不接受），数不能是 NaN 或无穷大（`allow_nan=False`）；键排序、无空白、非 ASCII 原样，再按 UTF-8 严格编码（孤立代理字符即失败）。合乎的许可字节与此前相同；不合的 `permit_sha256` 抛出 TypeError 或 ValueError，不给摘要，也不经转义或替换另取摘要。`linked_ids_sha256(ids)` 对编号做同样的严格检查，字节写法（ASCII 转义与默认分隔）不变。`refusal_record(...)` 的每个字段都能写成规范 JSON，调用方给的值写不成时记 null。
 
 入参不会被修改。所有拒绝都带固定诊断码，异常输入一律默拒，不抛出异常（`stage` 取值非法除外，那是调用方错误）。
 
@@ -79,7 +81,7 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 
 `evaluate` 返回 `allowed`、`code`（主码）、`codes`、`reason`、`missing_approval`、`purpose`、`affects_lock`（放行的非复审启动为 true）、`exception_id`、`work_id`、`engine`、`role`、`risk`、`linked_ids`、`authors_before`、`lock_before` 与 `warnings`（关联集外被跳过的坏历史）。
 
-`AUTHOR-LAUNCH-DENIED` 的 `reason` 取值：request、snapshot、risk-required、risk-conflict、risk-invalid、review-ack、review-high-risk-family、review-author、review-no-author、review-pairing、human-author-untrusted、adhoc-identity、adhoc-role、ack、run-id（只由 `issue_permit` 给出），以及形状检查没有预见的异常输入 unexpected（同样默拒）。`AUTHOR-PERMIT-WRITE` 的 `reason` 为 permit-id 时指拟用的许可编号无效或已被占用，为 issued-at 时指签发时间不是带时区的时间（契约第二节的写法），写入不可用时为 null。`PROBE-ISOLATION-CWD` 的 `reason` 指出未通过的核查项，`PROBE-PURPOSE-CONFLICT` 的 `reason` 指出矛盾类型。
+`AUTHOR-LAUNCH-DENIED` 的 `reason` 取值：request、snapshot、risk-required、risk-conflict、risk-invalid、review-ack、review-high-risk-family、review-author、review-no-author、review-pairing、human-author-untrusted、adhoc-identity、adhoc-role、ack、run-id（只由 `issue_permit` 给出），以及形状检查没有预见的异常输入 unexpected（同样默拒）。`AUTHOR-PERMIT-WRITE` 的 `reason` 为 permit-id 时指拟用的许可编号无效或已被占用，为 issued-at 时指签发时间不是带时区的时间（契约第二节的写法），为 encoding 时指许可行写不成规范 JSON 的 UTF-8 字节，写入不可用时为 null。`PROBE-ISOLATION-CWD` 的 `reason` 指出未通过的核查项，`PROBE-PURPOSE-CONFLICT` 的 `reason` 指出矛盾类型。
 
 ## 向量格式
 
