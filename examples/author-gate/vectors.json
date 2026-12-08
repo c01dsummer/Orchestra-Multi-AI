@@ -127,9 +127,10 @@
     {
       "id": "lock-voided-permit-not-author",
       "covers": ["writer-lock", "permit"],
-      "note": "只有确定性证据证明从未启动、追加 void 之后，该许可才不计作者。落盘的作废记录字段齐全。",
+      "note": "只有确定性证据证明从未启动、追加 void 之后，该许可才不计作者。落盘的作废记录字段齐全，run_id 正是该许可签发给的运行。",
       "snapshot": {"permits": [
-        {"type": "permit", "permit_id": "p-0", "work_id": "W-A", "family": "engine-beta", "role": "code", "exception_id": null},
+        {"type": "permit", "permit_id": "p-0", "run_id": "run-0", "work_id": "W-A", "family": "engine-beta", "role": "code",
+         "exception_id": null},
         {"type": "void", "permit_id": "p-0", "run_id": "run-0", "work_id": "W-A", "reason": "never_started", "entry": "host",
          "voided_at": "2026-01-02T00:00:00+00:00"}]},
       "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
@@ -138,11 +139,12 @@
     {
       "id": "lock-void-before-permit-ignored",
       "covers": ["writer-lock", "permit"],
-      "note": "void 只对在它之前出现的同 id 许可有效：排在许可前面的作废记录不解除该许可的作者身份与锁。",
+      "note": "void 只对在它之前出现的同 id 许可有效：排在许可前面的作废记录即使写的正是该许可的运行，也不解除该许可的作者身份与锁。",
       "snapshot": {"permits": [
         {"type": "void", "permit_id": "p-0", "run_id": "run-0", "work_id": "W-A", "reason": "never_started", "entry": "host",
          "voided_at": "2026-01-02T00:00:00+00:00"},
-        {"type": "permit", "permit_id": "p-0", "work_id": "W-A", "family": "engine-beta", "role": "code", "exception_id": null}]},
+        {"type": "permit", "permit_id": "p-0", "run_id": "run-0", "work_id": "W-A", "family": "engine-beta", "role": "code",
+         "exception_id": null}]},
       "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
       "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH"], "authors_before": ["engine-beta"],
                  "lock_before": {"state": "locked", "family": "engine-beta"}}
@@ -1095,10 +1097,10 @@
     {
       "id": "permit-legacy-line-still-authors",
       "covers": ["permit", "writer-lock"],
-      "note": "旧许可读回：没有 run_id、策略为旧版本的许可行，启动判定照样计作者、占锁。",
+      "note": "旧许可读回：没有 run_id、签发时间不带时区、策略为旧版本的许可行，启动判定照样计作者、占锁。",
       "snapshot": {"permits": [
         {"type": "permit", "permit_id": "p-0", "work_id": "W-A", "family": "engine-beta", "role": "code", "exception_id": null,
-         "policy": "author-launch/v1"}]},
+         "policy": "author-launch/v1", "issued_at": "2026-01-02T00:00:00"}]},
       "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
       "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH"], "authors_before": ["engine-beta"],
                  "lock_before": {"state": "locked", "family": "engine-beta"}}
@@ -1273,6 +1275,40 @@
         {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
          "expect": {"allowed": true, "codes": [], "authors_before": [], "lock_before": {"state": "none", "family": null}}},
         {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-C", "ack": "W-C:engine-alpha:code"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-PERMIT-FORMAT"]}}
+      ]
+    },
+    {
+      "id": "void-overrides-name-the-voided-run",
+      "covers": ["permit", "writer-lock", "fail-closed"],
+      "note": "void 简写可以写明 run_id、reason、entry、voided_at 代替默认值：写明的 run_id 正是该许可的运行时照常作废，作废时间可用任一时区；reason 不是 never_started 的是损坏行，对它所写的任务拒绝。",
+      "snapshot": {},
+      "steps": [
+        {"stage": "permit", "permit_id": "p-b", "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code", "run_id": "run-b"},
+         "expect": {"allowed": true, "codes": [], "permit": {"run_id": "run-b"}}},
+        {"void": {"permit_id": "p-b", "work_id": "W-A", "run_id": "run-b", "entry": "host-isolated-outer", "voided_at": "2026-01-02T08:00:00+08:00"}},
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+         "expect": {"allowed": true, "codes": [], "authors_before": [], "lock_before": {"state": "none", "family": null}}},
+        {"void": {"permit_id": "p-b", "work_id": "W-A", "reason": "crashed"}},
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-PERMIT-FORMAT"]}}
+      ]
+    },
+    {
+      "id": "void-legacy-permit-no-guessed-run",
+      "covers": ["permit", "writer-lock", "fail-closed"],
+      "note": "没有 run_id 的旧许可：作废记录不论写哪个运行标识都证明不了是它的运行，不猜，许可照样计作者、占锁；void 简写取不到运行标识也不补造，补全的记录缺 run_id，是损坏行，对它所写的任务拒绝。",
+      "snapshot": {"permits": [
+        {"type": "permit", "permit_id": "p-0", "work_id": "W-A", "family": "engine-beta", "role": "code", "exception_id": null}]},
+      "steps": [
+        {"void": {"permit_id": "p-0", "work_id": "W-A", "run_id": "run-0"}},
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH"], "authors_before": ["engine-beta"],
+                    "lock_before": {"state": "locked", "family": "engine-beta"}}},
+        {"stage": "permit", "permit_id": "p-1", "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code", "run_id": "run-1"},
+         "expect": {"allowed": true, "codes": [], "permit": {"authors_before": ["engine-beta"], "lock_before": {"state": "locked", "family": "engine-beta"}}}},
+        {"void": {"permit_id": "p-0", "work_id": "W-A"}},
+        {"stage": "early", "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code"},
          "expect": {"allowed": false, "codes": ["AUTHOR-PERMIT-FORMAT"]}}
       ]
     },
