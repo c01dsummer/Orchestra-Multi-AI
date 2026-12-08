@@ -21,7 +21,7 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 | --- | --- |
 | `evaluate(request, snapshot, policy, stage="early")` | 一次启动的判定；`stage` 为 early（早检，例外不比对提示摘要）或 permit（权威许可的判定，不核对运行标识与许可编号） |
 | `issue_permit(request, snapshot, policy, permit_id, at, entry)` | 权威许可的纯计算版本：放行时返回许可记录与 `permit_sha256`，拒绝时返回拒绝审计记录；不写任何文件。判定放行后再核对许可行本身，排在全部判定码之后：`run_id` 须为可用编号，否则 `AUTHOR-LAUNCH-DENIED`（reason 为 run-id）；`permit_id` 须为可用编号且未被 `snapshot.permits` 中任一行使用（作废记录、损坏行也算），否则 `AUTHOR-PERMIT-WRITE`（reason 为 permit-id） |
-| `permit_evidence(row, rows, records, require=False, outer_run_id=None)` | 一条运行记录的交付证据结论：verified、invalid、missing 或 legacy，附错误说明。v2 记录的 `run_id` 须为可用编号，两侧缺失不算一致；`outer_run_id` 是调用方已核对的外层运行标识，同样须可用；许可行格式、作废与编号冲突按启动判定的口径读取 |
+| `permit_evidence(row, rows, records, require=False, outer_run_id=None)` | 一条运行记录的交付证据结论：verified、invalid、missing 或 legacy，附错误说明。v2 记录的 `run_id` 须为可用编号，两侧缺失不算一致；`outer_run_id` 是调用方已核对的外层运行标识，同样须可用；许可行格式、作废与编号冲突按启动判定的口径读取；写着该许可编号的损坏行，`work_id` 可读且是许可本任务以外的任务时跳过，属于许可本任务或读不出任务时判失败 |
 
 可用编号：ASCII 字母或数字开头，其后为字母、数字或 `._-`，至多 128 个字符；`work_id`、`permit_id`、`run_id`、例外 id 都用这一语法。
 | `run_document(document)` | 逐条核对向量文件，返回每条的编号、是否通过与不符的字段名 |
@@ -88,4 +88,4 @@ vectors    [{id, covers, note, policy?（浅覆盖共用策略）, snapshot, sta
 sequences  [{id, covers, note, policy?, snapshot, steps}]
 ```
 
-`expect` 中出现的键逐一与判定结果比较；`permit` 只比较给出的许可字段，为 null 表示不应签发许可。序列的步骤共用一份快照：带 `request` 的步骤是一次启动，权威许可放行时把许可追加进快照；`{"run": 运行记录}` 追加运行记录；`{"void": {"permit_id", "work_id"}}` 追加作废记录。要签发许可的权威许可步骤，`request` 须带 `run_id`；`permit_id` 省略时取 `p-〈编号〉`，它本身须是可用编号且未被占用（序列步骤的编号含 `#`，须显式给出）。序列只模拟锁内串行，不代替真实并发或崩溃测试。
+`expect` 中出现的键逐一与判定结果比较；`permit` 只比较给出的许可字段，为 null 表示不应签发许可。序列的步骤共用一份快照：带 `request` 的步骤是一次启动，权威许可放行时把许可追加进快照；`{"run": 运行记录}` 追加运行记录；`{"void": {"permit_id", "work_id"}}` 追加作废记录。要签发许可的权威许可步骤，`request` 须带 `run_id`；`permit_id` 省略时取 `p-〈编号〉`；它不是可用编号时（序列步骤的编号含 `#`，或编号超过 126 个字符），改取 `p-` 加编号 UTF-8 字节的 SHA-256（64 位小写十六进制），同一编号总得到同一个可用编号，报告的编号不变。默认编号同样须未被占用；显式给出的 `permit_id` 原样使用，无效或已被占用时照常拒绝。序列只模拟锁内串行，不代替真实并发或崩溃测试。

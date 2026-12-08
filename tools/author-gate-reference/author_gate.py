@@ -680,8 +680,11 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None):
     for, once the caller has verified it). The row's run id must be usable: two missing ids never match. No other
     row may name the permit. Other lines with its id are read as at launch: only a well-formed never_started void
     of the same task, after the permit, voids it (and a voided permit cannot stand behind a recorded run); such a
-    void of another task is an id collision, and a damaged line naming the id is never skipped. The actual
-    families are the permit's one family. Older rows are legacy: reported, and failed only with REQUIRE."""
+    void of another task is an id collision. A damaged line naming the id is skipped only when its task is readable
+    and another one, as the launch skips one outside its set; of the permit's own task, or of no readable task, it
+    fails. No registry is read here, so any other task counts: damage on a linked one is the next launch's to
+    refuse. The actual families are the permit's one family. Older rows are legacy: reported, and failed only
+    with REQUIRE."""
     if not isinstance(row, dict) or not isinstance(rows, list):
         return "invalid", ["run record unreadable"]
     if row.get("author_launch_policy") != POLICY:
@@ -711,9 +714,12 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None):
         errors.append("run id missing")
     elif permit.get("run_id") != run_id and not (_name(outer_run_id) and permit.get("run_id") == outer_run_id):
         errors.append("launch permit run mismatch")
-    # Another permit line with this id was refused above; every other line with it is a void or damaged.
+    # Another permit line with this id was refused above; every other line with it is a void or damaged. A damaged
+    # line that plainly names another task is skipped, as at launch: it neither voids this permit nor can be this
+    # run's. One of the permit's own task, or whose task cannot be read, is never skipped.
     others = [(i, r) for i, r in enumerate(records) if i != index and r.get("permit_id") == permit_id]
-    if any(not _valid_void(r) for _, r in others):
+    damaged = [r for _, r in others if not _valid_void(r)]
+    if any(not _name(r.get("work_id")) or r["work_id"] == permit.get("work_id") for r in damaged):
         errors.append("launch permit named by a damaged ledger line")
     later = [r["work_id"] for i, r in others if i > index and _valid_void(r)]
     if any(work_id != permit.get("work_id") for work_id in later):
@@ -742,10 +748,18 @@ def _compare(expect, result, out=None):
     return mismatches
 
 
+def _default_permit_id(label):
+    """The permit id of a vector or step that names none: p-LABEL while that is a usable id, as before; else (a
+    sequence step's #, an id over 126 characters) p- and the SHA-256 of LABEL, usable and fixed for that label."""
+    candidate = "p-" + label
+    return candidate if _name(candidate) else "p-" + hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
 def _launch(step, snapshot, policy, label):
     stage = step.get("stage", "early")
     if stage == "permit":
-        out = issue_permit(step["request"], snapshot, policy, step.get("permit_id", "p-" + label),
+        # A permit_id the step gives, valid or not, is used as given; only an absent one is defaulted.
+        out = issue_permit(step["request"], snapshot, policy, step.get("permit_id", _default_permit_id(label)),
                            step.get("at", DEFAULT_AT), step.get("entry", "host"))
         return out["result"], out
     return evaluate(step["request"], snapshot, policy, stage), None
