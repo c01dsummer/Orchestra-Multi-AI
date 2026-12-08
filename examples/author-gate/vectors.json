@@ -236,6 +236,24 @@
       "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "risk-conflict"}
     },
     {
+      "id": "high-risk-declared-invalid-refused",
+      "covers": ["risk", "fail-closed"],
+      "note": "已登记高风险而自报的风险既不是 normal 也不是 high：先按取值非法拒绝，不被受管登记改成 high，也不签许可。",
+      "snapshot": {"registry": {"high_risk": ["W-A"]}},
+      "stage": "permit",
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "risk": "critical", "ack": "W-A:engine-alpha:code", "run_id": "run-1"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "risk-invalid", "permit": null}
+    },
+    {
+      "id": "review-high-risk-declared-invalid-refused",
+      "covers": ["review", "risk", "fail-closed"],
+      "note": "复审在已登记高风险的任务上自报非法风险：同样先按取值非法拒绝，不按 high 放行。",
+      "snapshot": {"registry": {"high_risk": ["W-A"]}, "runs": [{"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "stage": "permit",
+      "request": {"engine": "engine-alpha", "role": "review", "work_id": "W-A", "risk": "critical", "run_id": "run-review"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "risk-invalid", "permit": null}
+    },
+    {
       "id": "high-risk-first-writer",
       "covers": ["second-family"],
       "note": "高风险关联集的第一位写方放行。",

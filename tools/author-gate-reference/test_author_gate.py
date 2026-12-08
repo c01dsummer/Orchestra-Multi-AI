@@ -35,6 +35,8 @@ VOID_OVERRIDES = ("run_id", "reason", "entry", "voided_at")
 # An issued permit carries exactly the fields of contract section 8, restated here: no further record is evidence.
 PERMIT_FIELDS = ("type", "permit_id", "run_id", "work_id", "linked_ids_sha256", "authors_before", "lock_before",
                  "family", "role", "risk", "auth_resolved", "model", "policy", "exception_id", "entry", "issued_at")
+# The fields every permit line has, one issued before the others were required included (contract section 8).
+PERMIT_LINE_FIELDS = ("type", "permit_id", "work_id", "family", "role", "exception_id")
 # The vectors' policy families as a delivery caller holding that policy passes them (keyword families).
 FAMILIES = ["engine-alpha", "engine-beta", "engine-gamma"]
 # Fixture entries whose snapshots persist an incomplete void on purpose, to show it is a damaged line.
@@ -105,13 +107,29 @@ def complete_void(line):
             and all(USABLE_ID.fullmatch(line[key]) for key in ("permit_id", "run_id", "work_id")))
 
 
+def usable(value):
+    return isinstance(value, str) and USABLE_ID.fullmatch(value) is not None
+
+
+def well_formed_permit(line):
+    """Whether LINE reads as a permit line (contract section 8, older lines): type permit, at least PERMIT_LINE_FIELDS
+    and nothing outside PERMIT_FIELDS, usable ids, role code, other or review, and no exception or a usable one. Any
+    usable family name will do, as the sequence's void shorthand reads it (README, vector format)."""
+    return (isinstance(line, dict) and line.get("type") == "permit"
+            and set(PERMIT_LINE_FIELDS) <= set(line) <= set(PERMIT_FIELDS)
+            and all(usable(line[key]) for key in ("permit_id", "work_id", "family"))
+            and line["role"] in ("code", "other", "review")
+            and (line["exception_id"] is None or usable(line["exception_id"])))
+
+
 def expand_void(void, permits):
     """The complete record a sequence's {"void": ...} shorthand stands for (README, vector format): the run id of the
-    first permit line with that id, as that line states it (none when it names no run or no line has the id; never
-    invented), entry host and the fixed time. The fields the step states win."""
-    runs = [line.get("run_id") for line in permits if isinstance(line, dict) and line.get("type") == "permit"
-            and line.get("permit_id") == void.get("permit_id")]
-    return {**void_line(void["permit_id"], void["work_id"], runs[0] if runs else None), **void}
+    first well-formed permit line with that id while it is usable, else none (no such line, or one naming no usable
+    run; never invented, never taken from a damaged line), entry host and the fixed time. The fields the step states
+    win."""
+    lines = [line for line in permits if well_formed_permit(line) and line["permit_id"] == void.get("permit_id")]
+    run_id = lines[0].get("run_id") if lines else None
+    return {**void_line(void["permit_id"], void["work_id"], run_id if usable(run_id) else None), **void}
 
 
 def replay(document):
@@ -400,6 +418,31 @@ class VectorTests(unittest.TestCase):
         self.assertEqual(gate.run_document(document), [(label, True, []) for label in launch_labels(document)])
         self.assertReplayHolds(document)
 
+    def test_the_void_shorthand_takes_the_run_of_the_first_well_formed_permit_line(self):
+        # A damaged line with the id comes first, of another task (launch warns and skips it) and naming a usable run of
+        # its own. The shorthand takes the run of the well-formed line after it, so the void releases that permit;
+        # taken from the damaged line it would name another run and release nothing.
+        damaged = [("unknown role", permit_line("p-b", "W-C", role="author", run_id="run-x")),
+                   ("odd family", permit_line("p-b", "W-C", family=["engine-beta"], run_id="run-x")),
+                   ("undocumented field", permit_line("p-b", "W-C", run_id="run-x", note="synthetic")),
+                   ("no exception_id", without(permit_line("p-b", "W-C", run_id="run-x"), "exception_id"))]
+        shorthand = {"permit_id": "p-b", "work_id": "W-A"}
+        counted = {"request": writer("engine-alpha"),
+                   "expect": {"allowed": False, "codes": ["AUTHOR-LOCK-MISMATCH"], "authors_before": ["engine-beta"]}}
+        cancelled = {"request": writer("engine-alpha"),
+                     "expect": {"allowed": True, "codes": [], "authors_before": [],
+                                "lock_before": {"state": "none", "family": None}}}
+        for kind, line in damaged:
+            ledger = [line, permit_line("p-b", run_id="run-b")]
+            with self.subTest(damaged=kind):
+                self.assertFalse(well_formed_permit(line))
+                self.assertEqual(expand_void(shorthand, ledger)["run_id"], "run-b")
+                document = {**vectors(), "vectors": [],
+                            "sequences": [{"id": "shorthand-after-a-damaged-line", "snapshot": {"permits": ledger},
+                                           "steps": [counted, {"void": shorthand}, cancelled]}]}
+                self.assertEqual(gate.run_document(document), [(label, True, []) for label in launch_labels(document)])
+                self.assertReplayHolds(document)
+
 
 class DecisionTests(unittest.TestCase):
     def test_inputs_are_never_modified_and_the_result_is_deterministic(self):
@@ -484,6 +527,38 @@ class DecisionTests(unittest.TestCase):
             with self.subTest(now=now):
                 result = gate.evaluate(request(exception_id="EXC-W-A-1", now=now), snapshot, policy())
                 self.assertEqual(result["code"], "AUTHOR-EXCEPTION-EXPIRED")
+
+    def test_exception_times_compare_as_instants_written_as_z_or_an_offset(self):
+        # The window is [not_before, expires_at) (contract section 7). Z is UTC on every supported Python, 3.10
+        # included: the approval reads the same written either way, and so does the launch's time at each boundary.
+        snapshot = sequence(EXCEPTION_SEQUENCE)["snapshot"]
+        offsets = approval("EXC-W-A-1")
+        zulu = {**offsets, "not_before": "2026-01-01T00:00:00Z", "expires_at": "2026-01-03T00:00:00Z"}
+        expired = (False, ["AUTHOR-EXCEPTION-EXPIRED", "AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-SECOND-FAMILY"], None)
+        times = (("2026-01-01T08:00:00+08:00", True), ("2026-01-02T23:59:59Z", True), ("2025-12-31T23:59:59Z", False),
+                 ("2026-01-03T00:00:00Z", False), ("2026-01-02T19:00:00-05:00", False))
+        for label, item in (("offsets", offsets), ("Z", zulu)):
+            exceptions = {"version": 1, "approvals": [item], "revoked": []}
+            for now, admitted in times:
+                with self.subTest(approval=label, now=now):
+                    result = gate.evaluate(request(exception_id="EXC-W-A-1", now=now),
+                                           {**snapshot, "exceptions": exceptions}, policy())
+                    self.assertEqual((result["allowed"], result["codes"], result["exception_id"]),
+                                     (True, [], "EXC-W-A-1") if admitted else expired)
+
+    def test_business_input_is_the_first_probe_diagnostic(self):
+        # Contract section 4: business input (step 2) is judged before the purpose (step 3) and the probe's identity
+        # and isolation (step 8). Each case is refused under another code without it, and under PROBE-INPUT with it.
+        adhoc = {"adhoc": {"W-P": {"day": "D1", "agent": "代码员"}}}
+        probe = {"engine": "engine-alpha", "role": "other", "work_id": "W-P", "probe": True, "business_input": True,
+                 "agent": "代码员", "today": "D1"}
+        for label, changes, otherwise in (("purpose work", {"purpose": "work"}, "PROBE-PURPOSE-CONFLICT"),
+                                          ("formal task", {"work_id": "W-A"}, "PROBE-IDENTITY"),
+                                          ("home unobserved", {}, "PROBE-ISOLATION-UNVERIFIED")):
+            with self.subTest(case=label):
+                req = {**probe, **changes}
+                self.assertEqual(gate.evaluate({**req, "business_input": False}, adhoc, policy())["codes"], [otherwise])
+                self.assertEqual(gate.evaluate(req, adhoc, policy())["codes"], ["PROBE-INPUT"])
 
     def test_unknown_stage_is_a_caller_error(self):
         with self.assertRaises(ValueError):
@@ -1175,17 +1250,21 @@ class VoidRecordTests(unittest.TestCase):
         return without(line, field) if change == "left out" else {**line, field: change}
 
     def test_a_complete_void_cancels_the_permit_before_it(self):
-        void = void_line("p-1", run_id="run-b")
-        for label, ledger in (("issued permit", [self.permit, void]),
-                              ("older permit line", [permit_line("p-1", run_id="run-b"), void])):
-            for stage in ("early", "permit"):
-                with self.subTest(permit=label, stage=stage):
-                    result = gate.evaluate(writer("engine-alpha"), {"permits": ledger}, policy(), stage)
-                    self.assertEqual((result["allowed"], result["codes"], result["authors_before"], result["lock_before"],
-                                      result["warnings"]), (True, [], [], {"state": "none", "family": None}, []))
-        status, errors = gate.permit_evidence(self.row, [self.row], [self.permit, void_line("p-1", run_id="run-b")])
-        self.assertEqual(status, "invalid")
-        self.assertIn(self.VOIDED, errors)
+        # Its time may carry any offset, or Z for UTC, on every supported Python (3.10 included).
+        for voided_at in (VOIDED_AT, "2026-01-02T00:00:00Z", "2026-01-01T19:00:00-05:00"):
+            void = void_line("p-1", run_id="run-b", voided_at=voided_at)
+            for label, ledger in (("issued permit", [self.permit, void]),
+                                  ("older permit line", [permit_line("p-1", run_id="run-b"), void])):
+                for stage in ("early", "permit"):
+                    with self.subTest(voided_at=voided_at, permit=label, stage=stage):
+                        result = gate.evaluate(writer("engine-alpha"), {"permits": ledger}, policy(), stage)
+                        self.assertEqual((result["allowed"], result["codes"], result["authors_before"],
+                                          result["lock_before"], result["warnings"]),
+                                         (True, [], [], {"state": "none", "family": None}, []))
+            with self.subTest(voided_at=voided_at, stage="delivery"):
+                status, errors = gate.permit_evidence(self.row, [self.row], [self.permit, void])
+                self.assertEqual(status, "invalid")
+                self.assertIn(self.VOIDED, errors)
 
     def test_an_incomplete_void_on_its_task_is_damaged_wherever_it_sits(self):
         for field, change in self.DAMAGED:
@@ -1225,8 +1304,8 @@ class VoidAttributionTests(unittest.TestCase):
     """A void releases only the run its permit was issued for (contract sections 5 and 8): a complete void after the
     permit, of its task, naming the run the permit names. A void naming another run releases nothing, and no void
     releases a permit line that names no run (one from before run ids were required): no run identity is guessed.
-    Launch then keeps counting the permit as author and lock, or refuses the ledger as corrupt (which of the two is
-    left open; a release never is), and a delivery facing such a void fails closed."""
+    Such a void is neither an id collision nor a damaged line, so launch keeps counting the permit as author and lock
+    and decides exactly as without the void; a delivery facing such a void fails closed."""
 
     VOIDED = DeliveryVoidTests.VOIDED
 
@@ -1234,13 +1313,14 @@ class VoidAttributionTests(unittest.TestCase):
         out = gate.issue_permit(writer("engine-beta", run_id="run-b"), {}, policy(), "p-1")
         self.permit, self.row = out["permit"], run_row(out)
 
-    def assertNotReleased(self, req, snapshot, codes, author="engine-beta"):
-        """REQ decides on SNAPSHOT with AUTHOR still counted, refused or admitted by CODES; or the ledger is corrupt."""
+    def assertNotReleased(self, req, snapshot, codes, reason=None, authors=("engine-beta",)):
+        """REQ decides on SNAPSHOT exactly by CODES and REASON (admitted when CODES is empty), with exactly AUTHORS
+        counted, the unreleased permit's family among them."""
         for stage in ("early", "permit"):
             with self.subTest(stage=stage):
                 result = gate.evaluate(req, snapshot, policy(), stage)
-                if result["codes"] != ["AUTHOR-PERMIT-FORMAT"]:
-                    self.assertEqual((result["codes"], author in result["authors_before"]), (codes, True))
+                self.assertEqual((result["allowed"], result["codes"], result["reason"], result["authors_before"]),
+                                 (not codes, codes, reason, sorted(authors)))
 
     def test_a_void_releases_only_the_run_it_names(self):
         released = [self.permit, void_line("p-1", run_id="run-b")]
@@ -1314,14 +1394,15 @@ class VoidAttributionTests(unittest.TestCase):
         released = {**snapshot, "runs": rows, "permits": ledger + [void_line("p-b", run_id="run-b")]}
         result = gate.evaluate(reviewer("engine-beta", "high"), released, policy(), "permit")
         self.assertEqual((result["allowed"], result["authors_before"]), (True, ["engine-alpha"]))
+        both = ("engine-alpha", "engine-beta")
         for run in ("run-a", "run-x"):
             state = {**snapshot, "runs": rows, "permits": ledger + [void_line("p-b", run_id=run)]}
             with self.subTest(void_run=run):
-                self.assertNotReleased(writer("engine-alpha"), state, [])
+                self.assertNotReleased(writer("engine-alpha"), state, [], authors=both)
                 self.assertNotReleased(writer("engine-beta"), state,
-                                       ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"])
-                for engine in ("engine-beta", "engine-gamma"):
-                    self.assertNotReleased(reviewer(engine, "high"), state, ["AUTHOR-LAUNCH-DENIED"])
+                                       ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"], authors=both)
+                for engine, reason in (("engine-beta", "review-author"), ("engine-gamma", "review-high-risk-family")):
+                    self.assertNotReleased(reviewer(engine, "high"), state, ["AUTHOR-LAUNCH-DENIED"], reason, both)
                 self.assertEqual(gate.permit_evidence(row, rows, state["permits"]), ("verified", []))
         # The resumed run's own permit: a void of run-a voids it; a void of it naming another run fails closed too.
         status, errors = gate.permit_evidence(row, rows, ledger + [void_line("p-a", run_id="run-a")])
@@ -1479,9 +1560,10 @@ class DeliveryFamiliesTests(unittest.TestCase):
 
 
 class PermitPolicyTests(unittest.TestCase):
-    """Delivery verifies a v2 run only against a permit issued under the current policy, author-launch/v2 (contract
-    sections 8 and 10). Launch still reads a permit line from before, without a run id, under an older policy or without
-    a zoned issuance time, as the author, lock and consumption evidence it is."""
+    """Delivery verifies a v2 run only against a permit issued under the current policy, author-launch/v2, with risk
+    normal or high (contract sections 8 and 10). Launch still reads a permit line from before, without a run id, under
+    an older policy, without a zoned issuance time or without such a risk, as the author, lock and consumption evidence
+    it is."""
 
     NOT_CURRENT = (("older policy", {"policy": "author-launch/v1"}), ("newer policy", {"policy": "author-launch/v3"}),
                    ("no policy", None), ("null policy", {"policy": None}), ("empty policy", {"policy": ""}))
@@ -1505,6 +1587,29 @@ class PermitPolicyTests(unittest.TestCase):
                     self.assertEqual(status, "invalid")
                     self.assertTrue(errors)
 
+    def test_delivery_verifies_only_a_permit_of_risk_normal_or_high(self):
+        # Each restated permit carries its own digest, so only its risk decides; odd values fail without raising. Launch
+        # reads the very same line as before: an author, whatever its risk.
+        out = gate.issue_permit(writer("engine-beta", run_id="run-b"), {}, policy(), "p-1")
+        permit, row = out["permit"], run_row(out)
+        self.assertEqual(permit["risk"], "normal")
+        for risk in ("normal", "high", "critical", "HIGH", "", None, ["high"]):
+            restated = {**permit, "risk": risk}
+            claimed = dict(row, launch_permit_sha256=canonical_sha256(restated))
+            for options in ({}, {"require": True}, {"families": FAMILIES}):
+                with self.subTest(risk=risk, options=sorted(options)):
+                    status, errors = gate.permit_evidence(claimed, [claimed], [restated], **options)
+                    if risk in ("normal", "high"):
+                        self.assertEqual((status, errors), ("verified", []))
+                    else:
+                        self.assertEqual(status, "invalid")
+                        self.assertTrue(errors)
+            for stage in ("early", "permit"):
+                with self.subTest(risk=risk, stage=stage):
+                    result = gate.evaluate(writer("engine-alpha"), {"permits": [restated]}, policy(), stage)
+                    self.assertEqual((result["allowed"], result["codes"], result["authors_before"], result["warnings"]),
+                                     (False, ["AUTHOR-LOCK-MISMATCH"], ["engine-beta"], []))
+
     def older_lines(self):
         """(label, line): permit lines from before as launch still reads them; those naming a run name run-0."""
         issued = gate.issue_permit(writer("engine-beta", run_id="run-0"), {}, policy(), "p-0")["permit"]
@@ -1513,7 +1618,9 @@ class PermitPolicyTests(unittest.TestCase):
                 ("older policy with a run", dict(permit_line("p-0"), policy="author-launch/v1", run_id="run-0")),
                 ("issued, restated as older", dict(issued, policy="author-launch/v1")),
                 ("issued at a time without a zone", dict(issued, issued_at="2026-01-02T00:00:00")),
-                ("null issuance time", permit_line("p-0", issued_at=None))]
+                ("null issuance time", permit_line("p-0", issued_at=None)),
+                ("issued, restated with another risk", dict(issued, risk="critical")),
+                ("odd risk", permit_line("p-0", risk=["high"]))]
 
     def test_launch_still_counts_older_permit_lines(self):
         locked = {"state": "locked", "family": "engine-beta"}
@@ -1550,13 +1657,16 @@ class PermitPolicyTests(unittest.TestCase):
 
 
 class IssuedAtTests(unittest.TestCase):
-    """issued_at is a time with its zone (contract section 8). The authoritative permit is written only at such a time
-    and a v2 delivery verifies only a permit carrying one; launch keeps reading lines from before without one
-    (PermitPolicyTests). The contract fixes no code of its own for a bad issuance time, only that the line is refused
-    under one documented code after the decision's own, and that nothing is issued, consumed or locked."""
+    """issued_at is a time with its zone (contract section 8): an offset, or Z for UTC, on every supported Python (3.10
+    included), kept as written. The authoritative permit is written only at such a time and a v2 delivery verifies
+    only a permit carrying one; launch keeps reading lines from before without one (PermitPolicyTests). A bad issuance
+    time is refused after the decision's own codes as exactly AUTHOR-PERMIT-WRITE with reason issued-at (contract
+    section 4 step 12, README), and nothing is issued, consumed or locked."""
 
-    ZONED = ("2026-01-02T00:00:00+00:00", "2026-01-02T08:00:00+08:00", "2026-01-01T19:00:00-05:00")
+    ZONED = ("2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00Z", "2026-01-02T08:00:00+08:00",
+             "2026-01-01T19:00:00-05:00")
     NOT_ZONED = ("2026-01-02T00:00:00", "2026-01-02", "", None, 7, "not a time", "2026-02-30T00:00:00+00:00")
+    REFUSED = ("AUTHOR-PERMIT-WRITE", ["AUTHOR-PERMIT-WRITE"], "issued-at", None, False, None)
 
     def test_a_permit_is_written_only_at_a_zoned_time(self):
         for label, req, snapshot in admitted_launches():
@@ -1565,16 +1675,32 @@ class IssuedAtTests(unittest.TestCase):
                     out = gate.issue_permit(req, snapshot, policy(), "p-9", at)
                     self.assertIsNone(out["refusal"], out["result"]["codes"])
                     self.assertEqual(out["permit"]["issued_at"], at)
+                    self.assertEqual(out["permit_sha256"], canonical_sha256(out["permit"]))
             for at in self.NOT_ZONED:
                 with self.subTest(launch=label, at=at):
                     out = gate.issue_permit(req, snapshot, policy(), "p-9", at)
                     result = out["result"]
-                    self.assertEqual((out["permit"], out["permit_sha256"], result["allowed"], len(result["codes"]),
-                                      result["missing_approval"], result["affects_lock"], result["exception_id"]),
-                                     (None, None, False, 1, None, False, None))
-                    self.assertIn(result["code"], ("AUTHOR-PERMIT-WRITE", "AUTHOR-LAUNCH-DENIED"))
-                    self.assertNotEqual(result["reason"], "unexpected")
-                    self.assertEqual(out["refusal"]["codes"], result["codes"])
+                    self.assertEqual((out["permit"], out["permit_sha256"], result["allowed"]), (None, None, False))
+                    self.assertEqual((result["code"], result["codes"], result["reason"], result["missing_approval"],
+                                      result["affects_lock"], result["exception_id"]), self.REFUSED)
+                    self.assertEqual((out["refusal"]["code"], out["refusal"]["codes"]),
+                                     ("AUTHOR-PERMIT-WRITE", ["AUTHOR-PERMIT-WRITE"]))
+
+    def test_z_is_the_zero_offset_and_the_permit_keeps_it_as_written(self):
+        # The same launch at Z and at +00:00 issues the same permit but for issued_at, each kept as given: its digest
+        # is over that text, never over a re-encoded time. Both verify at delivery.
+        z, zero = "2026-01-02T00:00:00Z", "2026-01-02T00:00:00+00:00"
+        for label, req, snapshot in admitted_launches():
+            with self.subTest(launch=label):
+                at_z, at_zero = (gate.issue_permit(req, snapshot, policy(), "p-9", at) for at in (z, zero))
+                self.assertIsNotNone(at_z["permit"], at_z["result"]["codes"])
+                self.assertEqual(at_z["permit"], {**at_zero["permit"], "issued_at": z})
+                self.assertEqual(at_z["permit_sha256"], canonical_sha256({**at_zero["permit"], "issued_at": z}))
+                self.assertNotEqual(at_z["permit_sha256"], at_zero["permit_sha256"])
+                for out in (at_z, at_zero):
+                    row = run_row(out)
+                    self.assertEqual(gate.permit_evidence(row, [row], [out["permit"]], families=FAMILIES),
+                                     ("verified", []))
 
     def test_the_decision_answers_before_the_issuance_time(self):
         out = gate.issue_permit(writer("engine-alpha"), {"permits": [permit_line("p-0")]}, policy(), "p-1",
@@ -1583,9 +1709,10 @@ class IssuedAtTests(unittest.TestCase):
 
     def test_delivery_verifies_only_a_permit_issued_at_a_zoned_time(self):
         for at in self.ZONED:
-            out = gate.issue_permit(writer("engine-beta", run_id="run-b"), {}, policy(), "p-1", at)
-            row = run_row(out)
             with self.subTest(at=at):
+                out = gate.issue_permit(writer("engine-beta", run_id="run-b"), {}, policy(), "p-1", at)
+                self.assertIsNotNone(out["permit"], out["result"]["codes"])
+                row = run_row(out)
                 self.assertEqual(gate.permit_evidence(row, [row], [out["permit"]]), ("verified", []))
         out = gate.issue_permit(writer("engine-beta", run_id="run-b"), {}, policy(), "p-1")
         restated = [without(out["permit"], "issued_at")] + [{**out["permit"], "issued_at": at} for at in self.NOT_ZONED]
@@ -1647,6 +1774,33 @@ class RegistryTrustTests(unittest.TestCase):
                 result = gate.evaluate(reviewer("engine-alpha"), snapshot, policy())
                 self.assertEqual((result["allowed"], result["codes"], result["reason"]),
                                  (False, ["AUTHOR-LAUNCH-DENIED"], "risk-conflict"))
+
+    def test_a_stated_risk_is_checked_before_the_managed_registry_classifies(self):
+        # A stated risk is normal or high (README, request). Any other value is risk-invalid whether or not the managed
+        # registry classifies the task: it never becomes the registered high. Each registered launch below is admitted
+        # with the risk left out (a writer) or stated as high, so only the value refuses it.
+        registered = {"registry": {"high_risk": ["W-A"]}}
+        for risk in ("critical", "HIGH"):
+            for label, req, snapshot in (("writer", writer("engine-alpha", risk=risk), {}),
+                                         ("writer, registered", writer("engine-alpha", risk=risk), registered),
+                                         ("review", reviewer("engine-alpha", risk), beta_wrote(high=False)),
+                                         ("review, registered", reviewer("engine-alpha", risk), beta_wrote())):
+                for stage in ("early", "permit"):
+                    with self.subTest(risk=risk, launch=label, stage=stage):
+                        result = gate.evaluate(req, snapshot, policy(), stage)
+                        self.assertEqual((result["allowed"], result["codes"], result["reason"]),
+                                         (False, ["AUTHOR-LAUNCH-DENIED"], "risk-invalid"))
+                with self.subTest(risk=risk, launch=label, stage="issue"):
+                    out = gate.issue_permit(req, snapshot, policy(), "p-1")
+                    self.assertEqual((out["permit"], out["result"]["codes"], out["result"]["reason"]),
+                                     (None, ["AUTHOR-LAUNCH-DENIED"], "risk-invalid"))
+        for label, req, snapshot in (("writer, left out", writer("engine-alpha"), registered),
+                                     ("writer, high", writer("engine-alpha", risk="high"), registered),
+                                     ("review, high", reviewer("engine-alpha", "high"), beta_wrote())):
+            with self.subTest(control=label):
+                out = gate.issue_permit(req, snapshot, policy(), "p-1")
+                self.assertIsNotNone(out["permit"], out["result"]["codes"])
+                self.assertEqual((out["result"]["risk"], out["permit"]["risk"]), ("high", "high"))
 
     def test_log_registry_parents_and_authors_still_count(self):
         parents = {"registry": {"high_risk": ["W-A-CHILD"]}, "log_registry": {"parents": {"W-A-CHILD": ["W-A"]}},
