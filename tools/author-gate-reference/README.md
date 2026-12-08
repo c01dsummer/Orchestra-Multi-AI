@@ -64,7 +64,7 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 | 字段 | 说明 |
 | --- | --- |
 | `engine`、`role`、`work_id` | 家族、角色（code、other、review）、规范任务编号 |
-| `risk` | 自报风险 normal 或 high；写了其他值即拒绝（reason 为 risk-invalid），受管登记为高风险时也一样；非复审启动可省略 |
+| `risk` | 自报风险 normal 或 high；写了其他值即拒绝（reason 为 risk-invalid），受管登记为高风险时也一样；非复审启动可省略或写 null（由受管登记定级，未登记高风险为 normal），写空字符串则算写了其他值，同样拒绝；复审省略、写 null 或空字符串都按未写风险拒绝（reason 为 risk-required） |
 | `model`、`harness` | 解析后的模型名与入口；早检时模型可为空 |
 | `agent`、`today` | 发起助手与受管时区的当日标识，用于临时编号 |
 | `ack` | 知情声明 |

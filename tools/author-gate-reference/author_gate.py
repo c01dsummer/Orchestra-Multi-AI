@@ -380,10 +380,12 @@ def _risk(request, ids, registries, policy):
     # Only the managed registry classifies risk; the log directory's may add relations and engine authors, no more.
     registered = ids & {wid for document, trusted in registries if trusted for wid in document.get("high_risk", [])}
     risk = request["risk"]
+    # A review must state its risk: omitted, null and empty alike read as missing.
     if request["role"] == "review" and not risk:
         _deny("risk-required")
-    # A stated value is checked before the managed registry raises it: high risk never hides an invalid one.
-    if risk and risk not in ("normal", "high"):
+    # A stated value, the empty string included, is checked before the managed registry raises it: high risk never
+    # hides an invalid one. Only an omitted (null) risk is left to the managed registry and the normal default.
+    if risk is not None and risk not in ("normal", "high"):
         _deny("risk-invalid")
     if registered:
         if risk == "normal":
