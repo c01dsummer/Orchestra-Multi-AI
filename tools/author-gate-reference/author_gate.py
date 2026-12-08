@@ -497,25 +497,26 @@ def linked_ids_sha256(ids):
 
 
 def _instant(value):
-    """The instant a time with its zone names, or None: VALUE must be spelled as INSTANT and name a real date, clock
-    time and offset. Issuance, delivery, voids and exception windows all read times here, alike on every supported
-    Python: the instant is built from the captured numbers by date, date.fromisocalendar, timezone and datetime, never
-    by datetime.fromisoformat, whose accepted spellings differ between 3.10, 3.11 and 3.12. It orders instants
-    exactly, every fractional digit written included: (the zoned whole second, the fraction's digits without trailing
-    zeros), never rounded or truncated. VALUE itself, as recorded and digested, is never changed."""
+    """The instant a time with its zone names, an aware datetime, or None: VALUE must be spelled as INSTANT and name a
+    real date, clock time and offset. Issuance, delivery, voids and exception windows all read times here, alike on
+    every supported Python: the instant is built from the captured numbers by date, date.fromisocalendar, timezone and
+    datetime, never by datetime.fromisoformat, whose accepted spellings differ between 3.10, 3.11 and 3.12. The
+    fraction keeps the microsecond precision the standard library read times at: its first six digits, padded with
+    zeros when shorter, never rounded, so a stored time with a longer fraction names the instant it did before. VALUE
+    itself, as recorded and digested, is never changed."""
     match = INSTANT.fullmatch(value) if isinstance(value, str) else None
     if match is None:
         return None
     number = lambda group: int(match[group] or 0)
     offset = dt.timedelta(hours=number("offset_hour"), minutes=number("offset_minute"))
+    microsecond = int((match["fraction"] or "").ljust(6, "0")[:6])
     try:
         day = (dt.date.fromisocalendar(number("year"), number("week"), number("weekday")) if match["week"]
                else dt.date(number("year"), number("month"), number("day")))
-        at = dt.datetime(day.year, day.month, day.day, number("hour"), number("minute"), number("second"),
-                         tzinfo=dt.timezone(-offset if match["sign"] == "-" else offset))
+        return dt.datetime(day.year, day.month, day.day, number("hour"), number("minute"), number("second"),
+                           microsecond, tzinfo=dt.timezone(-offset if match["sign"] == "-" else offset))
     except (OverflowError, ValueError):
         return None
-    return at, (match["fraction"] or "").rstrip("0")
 
 
 def _single_line(value):

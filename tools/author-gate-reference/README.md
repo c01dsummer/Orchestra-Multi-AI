@@ -26,7 +26,7 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 
 可用编号：ASCII 字母或数字开头，其后为字母、数字或 `._-`，至多 128 个字符；`work_id`、`permit_id`、`run_id`、例外 id 都用这一语法。
 
-带时区的时间（`at`、`now`、`voided_at`、例外的 `not_before` 与 `expires_at`）只认 [契约](../../routing/AUTHOR-GATE.md) 第二节的一种写法：完整日期（`YYYY-MM-DD`、`YYYYMMDD`、`YYYY-Www-D`、`YYYYWwwD`），`T` 或一个空格，时刻（`hh`、`hh:mm`、`hh:mm:ss`、`hhmm`、`hhmmss`，只有秒可带 `.` 或 `,` 小数），再接 `Z` 或 `±hh`、`±hh:mm`、`±hhmm`，例如 `2026-01-02T00:00:00Z`、`2026-01-02T08:00:00.5+08:00`、`20260102T000000+0000`。签发、交付证据、作废与例外有效期共用模块常量 `INSTANT` 这一个语法；时刻由捕获的数字经 `date`、`date.fromisocalendar`、`timezone` 与 `datetime` 构造，不调用 `datetime.fromisoformat`。后者在 3.10、3.11、3.12 上接受的写法各不相同，3.12 还会把 `+05:99` 读作 `+06:39`、把缺日的周日期读作周一；改用固定语法后，Python 3.10 及更新版本的判定一致，读出的时刻也相同。小数秒逐位精确比较，比微秒更细的位也算。不合这一写法，或日期、时刻、偏移不存在，即为无效时间。原字符串只在判定时解析，记录、摘要与输出都用原样。
+带时区的时间（`at`、`now`、`voided_at`、例外的 `not_before` 与 `expires_at`）只认 [契约](../../routing/AUTHOR-GATE.md) 第二节的一种写法：完整日期（`YYYY-MM-DD`、`YYYYMMDD`、`YYYY-Www-D`、`YYYYWwwD`），`T` 或一个空格，时刻（`hh`、`hh:mm`、`hh:mm:ss`、`hhmm`、`hhmmss`，只有秒可带 `.` 或 `,` 小数），再接 `Z` 或 `±hh`、`±hh:mm`、`±hhmm`，例如 `2026-01-02T00:00:00Z`、`2026-01-02T08:00:00.5+08:00`、`20260102T000000+0000`。签发、交付证据、作废与例外有效期共用模块常量 `INSTANT` 这一个语法；时刻由捕获的数字经 `date`、`date.fromisocalendar`、`timezone` 与 `datetime` 构造，不调用 `datetime.fromisoformat`。后者在 3.10、3.11、3.12 上接受的写法各不相同，3.12 还会把 `+05:99` 读作 `+06:39`、把缺日的周日期读作周一；改用固定语法后，Python 3.10 及更新版本的判定一致，读出的时刻也相同。小数秒精确到微秒：取前六位，不足六位补 0，不舍入，更细的位不影响时刻（`.1234567` 与 `.123456` 是同一时刻），与此前在 Python 3.11 及更新版本上读出的时刻相同。不合这一写法，或日期、时刻、偏移不存在，即为无效时间。原字符串只在判定时解析，记录、摘要与输出都用原样。
 
 入参不会被修改。所有拒绝都带固定诊断码，异常输入一律默拒，不抛出异常（`stage` 取值非法除外，那是调用方错误）。
 
