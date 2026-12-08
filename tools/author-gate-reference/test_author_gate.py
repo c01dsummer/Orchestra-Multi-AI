@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,10 +23,91 @@ CONTRACT = ROOT / "routing/AUTHOR-GATE.md"
 CODE = re.compile(r"(?:AUTHOR|PROBE)-[A-Z0-9]+(?:-[A-Z0-9]+)*")
 # Codes only a real wrapper can raise: the reference never runs inside a sandbox.
 EXECUTOR_ONLY = {"AUTHOR-PERMIT-MISSING"}
+EXCEPTION_SEQUENCE = "managed-exception-single-use"
+
+
+def strict_json(text):
+    """Parse a fixture strictly (no duplicate keys, no NaN) without borrowing the parser under test."""
+    def pairs(items):
+        if len({key for key, _ in items}) != len(items):
+            raise ValueError("duplicate key")
+        return dict(items)
+
+    def constant(name):
+        raise ValueError(name)
+
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
 
 
 def vectors():
-    return gate._strict_json(VECTORS.read_text(encoding="utf-8"))
+    return strict_json(VECTORS.read_text(encoding="utf-8"))
+
+
+def sequence(sequence_id):
+    """A sequence picked by id, so adding or reordering sequences never changes what a test reads."""
+    matches = [item for item in vectors()["sequences"] if item["id"] == sequence_id]
+    if len(matches) != 1:
+        raise LookupError(sequence_id)
+    return matches[0]
+
+
+def approval(approval_id):
+    approvals = sequence(EXCEPTION_SEQUENCE)["snapshot"]["exceptions"]["approvals"]
+    matches = [item for item in approvals if item["approval_id"] == approval_id]
+    if len(matches) != 1:
+        raise LookupError(approval_id)
+    return matches[0]
+
+
+def launch_labels(document):
+    """Every launch the runner must report, in document order: vectors by id, sequence steps as id#step."""
+    labels = [vector["id"] for vector in document["vectors"]]
+    for item in document["sequences"]:
+        labels += ["%s#%d" % (item["id"], number) for number, step in enumerate(item["steps"], 1) if "request" in step]
+    return labels
+
+
+def replay(document):
+    """[(label, step, result, out)] for every launch, replayed here instead of by gate.run_document."""
+    launches = []
+
+    def launch(label, step, snapshot, pol):
+        stage = step.get("stage", "early")
+        if stage != "permit":
+            launches.append((label, step, gate.evaluate(step["request"], snapshot, pol, stage), None))
+            return None
+        out = gate.issue_permit(step["request"], snapshot, pol, step.get("permit_id", "p-" + label))
+        launches.append((label, step, out["result"], out))
+        return out["permit"]
+
+    for vector in document["vectors"]:
+        launch(vector["id"], vector, vector["snapshot"], {**document["policy"], **vector.get("policy", {})})
+    for item in document["sequences"]:
+        pol = {**document["policy"], **item.get("policy", {})}
+        snapshot = copy.deepcopy(item["snapshot"])
+        permits, runs = snapshot.setdefault("permits", []), snapshot.setdefault("runs", [])
+        for number, step in enumerate(item["steps"], 1):
+            if "run" in step:
+                runs.append(copy.deepcopy(step["run"]))
+            elif "void" in step:
+                permits.append({"type": "void", "reason": "never_started", **step["void"]})
+            else:
+                permit = launch("%s#%d" % (item["id"], number), step, snapshot, pol)
+                if permit is not None:
+                    permits.append(permit)
+    return launches
+
+
+def canonical_sha256(record):
+    text = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def run_child(*args):
+    """Run a child Python offline; it writes UTF-8 (-X utf8 survives -I) and the parent decodes UTF-8 strictly."""
+    env = {key: value for key, value in os.environ.items() if key != "ORCHESTRA_PRIVATE_WORDS"}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return subprocess.run([sys.executable, "-X", "utf8", *args], env=env, capture_output=True, encoding="utf-8")
 
 
 def policy(**changes):
@@ -52,13 +134,86 @@ def writer(engine, work_id="W-A", **fields):
     return request(engine=engine, work_id=work_id, ack=f"{work_id}:{engine}:code", **fields)
 
 
+def reviewer(engine, risk="normal", **fields):
+    return {"engine": engine, "role": "review", "work_id": "W-A", "risk": risk, **fields}
+
+
+def permit_line(permit_id, work_id="W-A", family="engine-beta", role="code"):
+    """A permit line as an executor appends it; only the fields the gate reads."""
+    return {"type": "permit", "permit_id": permit_id, "work_id": work_id, "family": family, "role": role,
+            "exception_id": None}
+
+
+def void_line(permit_id, work_id="W-A"):
+    return {"type": "void", "permit_id": permit_id, "work_id": work_id, "reason": "never_started"}
+
+
+def run_row(out):
+    """The run record an executor writes after launching under an issued permit."""
+    permit = out["permit"]
+    return {"run_id": permit["run_id"], "work_id": permit["work_id"], "engine": permit["family"],
+            "role": permit["role"], "author_launch_policy": "author-launch/v2",
+            "launch_permit_id": permit["permit_id"], "launch_permit_sha256": out["permit_sha256"],
+            "actual_engine_families": [permit["family"]]}
+
+
 class VectorTests(unittest.TestCase):
-    def test_every_vector_matches_the_reference(self):
-        outcomes = gate.run_document(vectors())
-        self.assertGreaterEqual(len(outcomes), 90)
-        for label, ok, mismatches in outcomes:
-            with self.subTest(vector=label):
-                self.assertTrue(ok, mismatches)
+    def test_every_entry_has_the_documented_shape(self):
+        document = vectors()
+        self.assertEqual(document["format"], "author-gate-vectors/1")
+        for vector in document["vectors"]:
+            with self.subTest(vector=vector["id"]):
+                self.assertLessEqual({"id", "covers", "note", "snapshot", "request", "expect"}, set(vector))
+                self.assertLessEqual(set(vector), {"id", "covers", "note", "policy", "snapshot", "stage", "permit_id",
+                                                   "request", "expect"})
+                self.assertIn(vector.get("stage", "early"), ("early", "permit"))
+                self.assertTrue(vector["covers"] and vector["expect"])
+        for item in document["sequences"]:
+            with self.subTest(sequence=item["id"]):
+                self.assertLessEqual({"id", "covers", "note", "snapshot", "steps"}, set(item))
+                self.assertLessEqual(set(item), {"id", "covers", "note", "policy", "snapshot", "steps"})
+                self.assertTrue(item["covers"] and item["steps"])
+                for step in item["steps"]:
+                    if "request" in step:
+                        self.assertLessEqual(set(step), {"stage", "permit_id", "request", "expect"})
+                        self.assertIn(step.get("stage", "early"), ("early", "permit"))
+                        self.assertTrue(step["expect"])
+                    else:
+                        self.assertIn(set(step), ({"run"}, {"void"}))
+
+    def test_the_runner_reports_every_launch_once_in_document_order(self):
+        document = vectors()
+        labels = launch_labels(document)
+        self.assertEqual(len(set(labels)), len(labels))
+        outcomes = gate.run_document(document)
+        self.assertEqual([label for label, _, _ in outcomes], labels)
+        self.assertEqual([(label, list(mismatches)) for label, ok, mismatches in outcomes if not ok or mismatches], [])
+
+    def test_every_expectation_holds_when_replayed_independently(self):
+        document = vectors()
+        launches = replay(document)
+        self.assertEqual([label for label, *_ in launches], launch_labels(document))
+        for label, step, result, out in launches:
+            expect = step["expect"]
+            with self.subTest(launch=label):
+                for key, value in expect.items():
+                    if key != "permit":
+                        self.assertIn(key, result)
+                        self.assertEqual(result[key], value, key)
+                if out is None:
+                    self.assertIsNone(expect.get("permit"))
+                    continue
+                permit = out["permit"]
+                # The permit stage issues a permit exactly when it admits, and audits exactly when it refuses.
+                self.assertEqual((permit is not None, out["refusal"] is None), (result["allowed"], result["allowed"]))
+                if permit is not None:
+                    self.assertEqual(out["permit_sha256"], canonical_sha256(permit))
+                if "permit" in expect and expect["permit"] is None:
+                    self.assertIsNone(permit)
+                elif "permit" in expect:
+                    self.assertIsNotNone(permit)
+                    self.assertLessEqual(set(expect["permit"]), set(permit))
+                    self.assertEqual({key: permit[key] for key in expect["permit"]}, expect["permit"])
 
     def test_vectors_cover_every_contract_topic(self):
         document = vectors()
@@ -157,13 +312,13 @@ class DecisionTests(unittest.TestCase):
                 self.assertEqual(gate.evaluate(odd, {}, policy())["codes"], ["AUTHOR-LAUNCH-DENIED"])
 
     def test_malformed_approvals_are_one_format_refusal(self):
-        approval = copy.deepcopy(vectors()["sequences"][-1]["snapshot"]["exceptions"]["approvals"][0])
+        base = approval("EXC-W-A-1")
         for field, value in (("acknowledges", [1, "second_family_becomes_author"]), ("max_uses", 2),
                              ("existing_families", ["engine-beta", "engine-beta"]), ("purpose", "probe"),
                              ("not_before", "2026-01-01T00:00:00"), ("lock_family", "human"), ("role", "review"),
                              ("approval_source", "line\nbreak"), ("input_sha256", "*")):
             with self.subTest(field=field):
-                document = {"version": 1, "approvals": [{**approval, field: value}], "revoked": []}
+                document = {"version": 1, "approvals": [{**base, field: value}], "revoked": []}
                 result = gate.evaluate(request(exception_id="EXC-W-A-1", now="2026-01-02T00:00:00+00:00"),
                                        {**beta_wrote(), "exceptions": document}, policy())
                 self.assertEqual(result["code"], "AUTHOR-EXCEPTION-FORMAT")
@@ -171,7 +326,7 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(result["code"], "AUTHOR-EXCEPTION-FORMAT")
 
     def test_exception_time_must_be_provable(self):
-        snapshot = copy.deepcopy(vectors()["sequences"][-1]["snapshot"])
+        snapshot = sequence(EXCEPTION_SEQUENCE)["snapshot"]
         for now in (None, "2026-01-02", "2026-01-03T00:00:00+00:00"):
             with self.subTest(now=now):
                 result = gate.evaluate(request(exception_id="EXC-W-A-1", now=now), snapshot, policy())
@@ -180,6 +335,158 @@ class DecisionTests(unittest.TestCase):
     def test_unknown_stage_is_a_caller_error(self):
         with self.assertRaises(ValueError):
             gate.evaluate(request(), {}, policy(), stage="late")
+
+
+class PermitLedgerTests(unittest.TestCase):
+    """Duplicated or reordered permit-ledger lines, judged at launch (contract sections 3, 4 and 8)."""
+
+    SHAPE = ("allowed", "code", "codes", "missing_approval", "authors_before", "lock_before")
+
+    def assertFormatRefusal(self, req, snapshot):
+        # A duplicated id is refused before any author is counted, like any other corrupt line on the linked set.
+        broken = {**snapshot, "permits": [{"type": "permit", "work_id": req["work_id"]}]}
+        for stage in ("early", "permit"):
+            with self.subTest(stage=stage):
+                result = gate.evaluate(req, snapshot, policy(), stage)
+                self.assertEqual((result["allowed"], result["codes"]), (False, ["AUTHOR-PERMIT-FORMAT"]))
+                reference = gate.evaluate(req, broken, policy(), stage)
+                self.assertEqual({key: result[key] for key in self.SHAPE}, {key: reference[key] for key in self.SHAPE})
+        out = gate.issue_permit(req, snapshot, policy(), "p-new")
+        self.assertIsNone(out["permit"])
+        self.assertEqual(out["refusal"]["codes"], ["AUTHOR-PERMIT-FORMAT"])
+
+    def test_a_duplicated_permit_id_on_the_linked_set_is_corrupt(self):
+        high, linked = {"high_risk": ["W-A"]}, {"parents": {"W-A-CHILD": ["W-A"]}}
+        beta, alpha = permit_line("p-0"), permit_line("p-0", family="engine-alpha")
+        review = permit_line("p-r", family="engine-gamma", role="review")
+        cases = [
+            # The void between the copies would otherwise erase engine-beta and admit a second family.
+            ("void between copies", {"registry": high, "permits": [beta, void_line("p-0"), dict(beta)]},
+             writer("engine-alpha")),
+            ("identical copies", {"registry": high, "permits": [alpha, dict(alpha)]}, writer("engine-alpha")),
+            ("copies disagree", {"permits": [alpha, beta]}, writer("engine-alpha")),
+            ("one copy on a linked task", {"registry": linked, "permits": [permit_line("p-9", "W-C"),
+                                                                           permit_line("p-9", "W-A-CHILD")]},
+             writer("engine-alpha")),
+            ("launch from the linked task", {"registry": linked, "permits": [beta, dict(beta)]},
+             writer("engine-alpha", "W-A-CHILD")),
+            ("review permits", {**beta_wrote(high=False), "permits": [review, dict(review)]}, writer("engine-beta")),
+            ("review launch", {**beta_wrote(high=False), "permits": [beta, dict(beta)]}, reviewer("engine-alpha")),
+        ]
+        for label, snapshot, req in cases:
+            with self.subTest(case=label):
+                self.assertFormatRefusal(req, snapshot)
+
+    def test_a_duplicated_permit_id_on_unrelated_work_only_warns(self):
+        unrelated = [permit_line("p-9", "W-C"), void_line("p-9", "W-C"), permit_line("p-9", "W-C")]
+        cases = [({"registry": {"high_risk": ["W-A"]}, "permits": unrelated}, True, [], [],
+                  {"state": "none", "family": None}),
+                 ({"permits": unrelated + [permit_line("p-1")]}, False, ["AUTHOR-LOCK-MISMATCH"], ["engine-beta"],
+                  {"state": "locked", "family": "engine-beta"})]
+        for snapshot, allowed, codes, authors, lock in cases:
+            for stage in ("early", "permit"):
+                with self.subTest(allowed=allowed, stage=stage):
+                    result = gate.evaluate(writer("engine-alpha"), snapshot, policy(), stage)
+                    self.assertEqual((result["allowed"], result["codes"], result["authors_before"], result["lock_before"]),
+                                     (allowed, codes, authors, lock))
+                    self.assertTrue(result["warnings"])
+        out = gate.issue_permit(writer("engine-alpha"), cases[0][0], policy(), "p-new")
+        self.assertEqual((out["permit"]["authors_before"], out["refusal"]), ([], None))
+        # The same lines are corrupt for the task they name, and for any set that comes to include it.
+        self.assertFormatRefusal(writer("engine-alpha", "W-C"), {"permits": unrelated})
+        self.assertFormatRefusal(writer("engine-alpha"), {"registry": {"parents": {"W-C": ["W-A"]}}, "permits": unrelated})
+
+    def test_a_void_only_cancels_a_permit_listed_before_it(self):
+        cases = [("void first", {"permits": [void_line("p-0"), permit_line("p-0")]}, False,
+                  ["AUTHOR-LOCK-MISMATCH"], ["engine-beta"]),
+                 ("void first, high risk", {"registry": {"high_risk": ["W-A"]},
+                                            "permits": [void_line("p-0"), permit_line("p-0")]}, False,
+                  ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-SECOND-FAMILY"], ["engine-beta"]),
+                 ("void after", {"permits": [permit_line("p-0"), void_line("p-0")]}, True, [], [])]
+        for label, snapshot, allowed, codes, authors in cases:
+            for stage in ("early", "permit"):
+                with self.subTest(case=label, stage=stage):
+                    result = gate.evaluate(writer("engine-alpha"), snapshot, policy(), stage)
+                    self.assertEqual((result["allowed"], result["codes"], result["authors_before"]),
+                                     (allowed, codes, authors))
+
+
+class ReviewPermitTests(unittest.TestCase):
+    """Review launches at the permit stage: the review gate, the resolved model family and the permit write."""
+
+    def test_an_unwritable_permit_ledger_refuses_a_review_too(self):
+        for risk, snapshot in (("normal", beta_wrote(high=False)), ("high", beta_wrote())):
+            req, unwritable = reviewer("engine-alpha", risk), {**snapshot, "unavailable": ["permit_write"]}
+            with self.subTest(risk=risk):
+                self.assertTrue(gate.evaluate(req, snapshot, policy(), "permit")["allowed"])
+                # The early check writes nothing, so only the authoritative permit stage can fail the write.
+                self.assertTrue(gate.evaluate(req, unwritable, policy(), "early")["allowed"])
+                result = gate.evaluate(req, unwritable, policy(), "permit")
+                self.assertEqual((result["allowed"], result["codes"], result["missing_approval"], result["affects_lock"]),
+                                 (False, ["AUTHOR-PERMIT-WRITE"], None, False))
+                out = gate.issue_permit(req, unwritable, policy(), "p-review")
+                self.assertIsNone(out["permit"])
+                self.assertEqual((out["refusal"]["codes"], out["refusal"]["role"]), (["AUTHOR-PERMIT-WRITE"], "review"))
+        # Writers already behave this way; the rule does not depend on the role.
+        self.assertEqual(gate.evaluate(request(), {"unavailable": ["permit_write"]}, policy(), "permit")["codes"],
+                         ["AUTHOR-PERMIT-WRITE"])
+
+    def test_the_review_gate_answers_before_the_permit_write(self):
+        unwritable = {**beta_wrote(high=False), "unavailable": ["permit_write"]}
+        result = gate.evaluate(reviewer("engine-beta"), unwritable, policy(), "permit")
+        self.assertEqual((result["codes"], result["reason"]), (["AUTHOR-LAUNCH-DENIED"], "review-author"))
+
+    def test_a_review_model_of_another_family_is_refused_before_launch(self):
+        snapshot = beta_wrote(high=False)
+        self.assertTrue(gate.evaluate(reviewer("engine-gamma", model="gamma-review"), snapshot, policy(), "permit")["allowed"])
+        foreign = reviewer("engine-gamma", model="alpha-code")
+        for stage in ("early", "permit"):
+            with self.subTest(stage=stage):
+                result = gate.evaluate(foreign, snapshot, policy(), stage)
+                self.assertEqual((result["allowed"], result["codes"], result["missing_approval"]),
+                                 (False, ["AUTHOR-FAMILY-PREFLIGHT"], None))
+        self.assertIsNone(gate.issue_permit(foreign, snapshot, policy(), "p-review")["permit"])
+        # A model that resolves to the author's own family is refused as well, by either of the two rules.
+        author_model = reviewer("engine-alpha", model="beta-review")
+        for stage in ("early", "permit"):
+            with self.subTest(stage=stage, model="beta-review"):
+                result = gate.evaluate(author_model, snapshot, policy(), stage)
+                self.assertFalse(result["allowed"])
+                self.assertIn(result["code"], ("AUTHOR-FAMILY-PREFLIGHT", "AUTHOR-LAUNCH-DENIED"))
+                self.assertIsNone(result["missing_approval"])
+        self.assertIsNone(gate.issue_permit(author_model, snapshot, policy(), "p-review")["permit"])
+
+    def test_a_high_risk_review_family_must_be_provable(self):
+        snapshot = beta_wrote()
+        unprovable = reviewer("engine-alpha", "high", model="mystery-model", harness="harness-shared")
+        for stage in ("early", "permit"):
+            with self.subTest(stage=stage):
+                result = gate.evaluate(unprovable, snapshot, policy(), stage)
+                self.assertEqual((result["allowed"], result["codes"], result["missing_approval"]),
+                                 (False, ["AUTHOR-FAMILY-UNPROVABLE"], None))
+        self.assertIsNone(gate.issue_permit(unprovable, snapshot, policy(), "p-review")["permit"])
+        # The early check may run before the model is resolved; a single-family harness proves an unlisted model.
+        self.assertTrue(gate.evaluate(reviewer("engine-alpha", "high", harness="harness-shared"), snapshot, policy(),
+                                      "early")["allowed"])
+        self.assertTrue(gate.evaluate(reviewer("engine-alpha", "high", model="mystery-model"), snapshot, policy(),
+                                      "permit")["allowed"])
+
+    def test_a_review_permit_names_the_engine_its_delivery_is_checked_against(self):
+        snapshot = beta_wrote()
+        out = gate.issue_permit(reviewer("engine-alpha", "high", model="alpha-code", run_id="run-review"), snapshot,
+                                policy(), "p-review")
+        permit = out["permit"]
+        self.assertEqual((permit["family"], permit["role"], permit["model"], permit["risk"], permit["authors_before"]),
+                         ("engine-alpha", "review", "alpha-code", "high", ["engine-beta"]))
+        row = run_row(out)
+        self.assertEqual(gate.permit_evidence(row, [row], [permit]), ("verified", []))
+        for changed in ({"actual_engine_families": ["engine-beta"]}, {"engine": "engine-beta"},
+                        {"actual_engine_families": ["engine-alpha", "engine-beta"]}):
+            with self.subTest(changed=changed):
+                other = {**row, **changed}
+                self.assertEqual(gate.permit_evidence(other, [other], [permit])[0], "invalid")
+        after = gate.evaluate(writer("engine-beta"), {**snapshot, "permits": [permit]}, policy(), "permit")
+        self.assertEqual((after["allowed"], after["authors_before"]), (True, ["engine-beta"]))
 
 
 class WriterResumeTests(unittest.TestCase):
@@ -301,6 +608,29 @@ class WriterResumeTests(unittest.TestCase):
         self.assertEqual((again["allowed"], again["authors_before"], again["lock_before"]),
                          (True, self.PAIR, {"state": "locked", "family": "engine-alpha"}))
 
+    def test_the_original_writer_keeps_resuming_with_verified_delivery(self):
+        snapshot = {**both_wrote(writer_locks={"W-A": "engine-alpha"}), "permits": []}
+        rows = []
+        for number in (1, 2, 3):
+            with self.subTest(resumption=number):
+                out = gate.issue_permit(writer("engine-alpha", run_id="run-r%d" % number, model="alpha-code"),
+                                        snapshot, policy(), "p-r%d" % number)
+                self.assertIsNotNone(out["permit"], out["result"]["codes"])
+                self.assertEqual((out["permit"]["authors_before"], out["permit"]["lock_before"],
+                                  out["permit"]["exception_id"]),
+                                 (self.PAIR, {"state": "locked", "family": "engine-alpha"}, None))
+                rows.append(run_row(out))
+                snapshot = {**snapshot, "permits": snapshot["permits"] + [out["permit"]],
+                            "runs": snapshot["runs"] + [rows[-1]]}
+                self.assertRefusedEverywhere(writer("engine-beta"), snapshot,
+                                             ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"])
+        for row in rows:
+            self.assertEqual(gate.permit_evidence(row, rows, snapshot["permits"]), ("verified", []))
+        # A duplicated permit line is corruption: the registration does not paper over it.
+        corrupt = {**snapshot, "permits": snapshot["permits"] + [dict(snapshot["permits"][-1])]}
+        self.assertRefusedEverywhere(writer("engine-alpha"), corrupt, ["AUTHOR-PERMIT-FORMAT"])
+        self.assertEqual(gate.permit_evidence(rows[-1], rows, corrupt["permits"])[0], "invalid")
+
     def test_normal_risk_with_a_registered_lock_is_unchanged(self):
         snapshot = both_wrote(high=False, writer_locks={"W-A": "engine-alpha"})
         result = gate.evaluate(writer("engine-alpha"), snapshot, policy())
@@ -316,8 +646,7 @@ class RecordTests(unittest.TestCase):
                                 "p-1", "2026-01-02T00:00:00+00:00", "host")
         permit = out["permit"]
         self.assertEqual(tuple(permit), gate.PERMIT_FIELDS)
-        canonical = json.dumps(permit, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        self.assertEqual(out["permit_sha256"], hashlib.sha256(canonical.encode("utf-8")).hexdigest())
+        self.assertEqual(out["permit_sha256"], canonical_sha256(permit))
         self.assertEqual((permit["policy"], permit["entry"], permit["auth_resolved"], permit["model"]),
                          ("author-launch/v2", "host", "pool-a", "alpha-code"))
         self.assertNotEqual(gate.permit_sha256({**permit, "run_id": "run-2"}), out["permit_sha256"])
@@ -393,6 +722,73 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.evidence(inner)[0], "invalid")
         self.assertEqual(self.evidence(inner, outer_run_id="run-1"), ("verified", []))
 
+    def test_a_void_only_cancels_the_permit_listed_before_it(self):
+        void = void_line("p-1")
+        self.assertEqual(self.evidence(records=[void, self.permit]), ("verified", []))
+        status, errors = self.evidence(records=[self.permit, void])
+        self.assertEqual(status, "invalid")
+        self.assertIn("launch permit voided but the run is recorded", errors)
+
+    def test_unrelated_ledger_lines_leave_the_verdict_alone(self):
+        other = dict(self.permit, permit_id="p-9", run_id="run-9", work_id="W-C")
+        records = [other, self.permit, void_line("p-9", "W-C"), dict(other)]
+        self.assertEqual(self.evidence(records=records), ("verified", []))
+        # A second copy of this run's own permit never verifies, wherever a void sits.
+        for records in ([self.permit, void_line("p-1"), dict(self.permit)],
+                        [void_line("p-1"), self.permit, dict(self.permit)]):
+            with self.subTest(records=[line["type"] for line in records]):
+                self.assertEqual(self.evidence(records=records)[0], "invalid")
+
+
+class ExportCheckTests(unittest.TestCase):
+    """scripts/check.py, which check.sh and export.sh run first, must accept exactly the vector ids the runner accepts."""
+
+    PUBLIC = ("README.md", "SKILL.md", "CHANGELOG.md", "LICENSE", ".gitignore",
+              "roles", "process", "routing", "examples", "scripts", "tools", "docs", ".github")
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(prefix="author-gate-export-")
+        cls.addClassCleanup(temp.cleanup)
+        cls.repo = Path(temp.name) / "orchestra"
+        cls.repo.mkdir()
+        for name in cls.PUBLIC:
+            source, target = ROOT / name, cls.repo / name
+            if source.is_dir():
+                shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            else:
+                shutil.copy2(source, target)
+
+    def verdicts(self, place, vector_id):
+        """(check.py accepts, runner accepts) for the shipped document with one entry id replaced."""
+        document = vectors()
+        document[place][0]["id"] = vector_id
+        path = self.repo / "examples/author-gate/vectors.json"
+        path.write_text(json.dumps(document, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        check = run_child("-I", "-B", str(self.repo / "scripts/check.py"))
+        runner = run_child("-B", str(self.repo / "tools/author-gate-reference/author_gate.py"), str(path))
+        self.assertIn(check.returncode, (0, 1), check.stdout + check.stderr)
+        self.assertIn(runner.returncode, (0, 1, 2), runner.stderr)
+        return check.returncode == 0, runner.returncode != 2
+
+    def test_vector_ids_are_checked_with_the_runner_syntax(self):
+        document = vectors()
+        shipped, taken = document["vectors"][0]["id"], document["sequences"][0]["id"]
+        # (entry list, id, whether the runner itself must accept it; None leaves that to the runner)
+        probes = [("vectors", shipped, True), ("sequences", taken, True),
+                  ("vectors", "A.b_c-9", None), ("vectors", "x" * 128, None), ("vectors", "x" * 129, None),
+                  ("vectors", "-lead", None), ("vectors", ".lead", None), ("vectors", "a/b", None),
+                  ("vectors", "a#1", None), ("vectors", "向量-1", None),
+                  ("vectors", "bad id", False), ("vectors", "line\nid", False), ("vectors", " lead", False),
+                  ("vectors", "", False), ("vectors", 7, False), ("vectors", None, False), ("vectors", taken, False),
+                  ("sequences", "bad id", False)]
+        for place, vector_id, runner_accepts in probes:
+            with self.subTest(place=place, vector_id=vector_id):
+                check, runner = self.verdicts(place, vector_id)
+                if runner_accepts is not None:
+                    self.assertEqual(runner, runner_accepts)
+                self.assertEqual(check, runner)
+
 
 class BoundaryTests(unittest.TestCase):
     def test_the_reference_imports_only_pure_standard_modules(self):
@@ -406,15 +802,16 @@ class BoundaryTests(unittest.TestCase):
         self.assertLessEqual(names, {"copy", "datetime", "hashlib", "json", "re", "sys", "unicodedata"})
 
     def run_cli(self, *args):
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-        return subprocess.run([sys.executable, "-B", str(HERE / "author_gate.py"), *args],
-                              text=True, capture_output=True, env=env)
+        return run_child("-B", str(HERE / "author_gate.py"), *args)
 
     def test_cli_checks_every_vector_and_reports_mismatches(self):
+        labels = launch_labels(vectors())
         result = self.run_cli(str(VECTORS))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse(any(line.startswith("不符 ") for line in result.stdout.splitlines()))
-        self.assertIn("不符 0 条", result.stdout)
+        lines = result.stdout.splitlines()
+        self.assertEqual(result.returncode, 0, [line for line in lines if not line.startswith("通过 ")] + [result.stderr])
+        self.assertEqual(lines[:-1], ["通过 " + label for label in labels])
+        self.assertIn("共 %d 条" % len(labels), lines[-1])
+        self.assertIn("不符 0 条", lines[-1])
         with tempfile.TemporaryDirectory(prefix="author-gate-") as temp:
             document = vectors()
             document["vectors"][0]["expect"]["allowed"] = False
@@ -422,7 +819,7 @@ class BoundaryTests(unittest.TestCase):
             wrong.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
             result = self.run_cli(str(wrong))
             self.assertEqual(result.returncode, 1)
-            self.assertIn("不符 " + document["vectors"][0]["id"] + "：allowed", result.stdout)
+            self.assertIn("不符 " + document["vectors"][0]["id"] + "：allowed", result.stdout.splitlines())
             broken = Path(temp) / "broken.json"
             broken.write_text('{"format": "author-gate-vectors/1", "format": 1}', encoding="utf-8")
             result = self.run_cli(str(broken))

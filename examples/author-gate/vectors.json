@@ -135,6 +135,17 @@
       "expect": {"allowed": true, "codes": [], "authors_before": [], "lock_before": {"state": "none", "family": null}}
     },
     {
+      "id": "lock-void-before-permit-ignored",
+      "covers": ["writer-lock", "permit"],
+      "note": "void 只对在它之前出现的同 id 许可有效：排在许可前面的作废记录不解除该许可的作者身份与锁。",
+      "snapshot": {"permits": [
+        {"type": "void", "permit_id": "p-0", "work_id": "W-A", "reason": "never_started"},
+        {"type": "permit", "permit_id": "p-0", "work_id": "W-A", "family": "engine-beta", "role": "code", "exception_id": null}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH"], "authors_before": ["engine-beta"],
+                 "lock_before": {"state": "locked", "family": "engine-beta"}}
+    },
+    {
       "id": "lock-scope-high-normal-risk",
       "covers": ["writer-lock"],
       "note": "writer_lock_scope=high 时普通风险不按锁拒绝；lock_before 仍如实报告派生结果。",
@@ -571,6 +582,44 @@
       "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "review-no-author"}
     },
     {
+      "id": "review-permit-write-unavailable",
+      "covers": ["review", "permit", "fail-closed"],
+      "note": "放行的复审同样签许可：权威许可阶段许可写不进去时复审也拒绝，不启动。",
+      "snapshot": {"runs": [{"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"}], "unavailable": ["permit_write"]},
+      "stage": "permit",
+      "request": {"engine": "engine-alpha", "role": "review", "work_id": "W-A", "risk": "normal"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-PERMIT-WRITE"], "affects_lock": false, "permit": null}
+    },
+    {
+      "id": "review-model-of-other-family",
+      "covers": ["review", "family"],
+      "note": "复审解析出的模型属于另一家：启动前按家族预检拒绝，否则许可家族与实际家族对不上。",
+      "snapshot": {"runs": [{"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-gamma", "role": "review", "work_id": "W-A", "risk": "normal", "model": "alpha-code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-FAMILY-PREFLIGHT"], "missing_approval": null, "affects_lock": false}
+    },
+    {
+      "id": "review-family-unprovable-high-risk",
+      "covers": ["review", "family"],
+      "note": "高风险复审的模型名不在受管表、入口也不能证明只连一家：复审独立无法证明，拒绝。",
+      "snapshot": {"registry": {"high_risk": ["W-A"]}, "runs": [{"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "stage": "permit",
+      "request": {"engine": "engine-alpha", "role": "review", "work_id": "W-A", "risk": "high", "model": "mystery-model", "harness": "harness-shared"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-FAMILY-UNPROVABLE"], "missing_approval": null, "permit": null}
+    },
+    {
+      "id": "review-permit-records-engine-family",
+      "covers": ["review", "family", "permit"],
+      "note": "复审模型解析为本家：放行并签复审许可，许可家族即本次引擎，供交付证据核对。",
+      "snapshot": {"registry": {"high_risk": ["W-A"]}, "runs": [{"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "stage": "permit",
+      "permit_id": "p-review",
+      "request": {"engine": "engine-alpha", "role": "review", "work_id": "W-A", "risk": "high", "model": "alpha-code", "run_id": "run-review"},
+      "expect": {"allowed": true, "codes": [], "affects_lock": false,
+                 "permit": {"permit_id": "p-review", "run_id": "run-review", "family": "engine-alpha", "role": "review", "risk": "high",
+                            "model": "alpha-code", "authors_before": ["engine-beta"], "exception_id": null}}
+    },
+    {
       "id": "family-preflight-other-family-model",
       "covers": ["family"],
       "note": "解析出的模型属于另一家：请求发出前拒绝，不可由批准解除。",
@@ -677,6 +726,38 @@
       "snapshot": {"permits": [{"type": "permit", "work_id": "W-C"}]},
       "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
       "expect": {"allowed": true, "codes": [], "warnings": ["permit-record-outside-set-skipped"]}
+    },
+    {
+      "id": "fail-permit-duplicate-id-in-set",
+      "covers": ["fail-closed", "permit", "second-family"],
+      "note": "关联集内两条许可同用一个 permit_id，中间夹着作废记录：账本损坏，在计算作者集之前拒绝，不能借作废抹掉已有作者。",
+      "snapshot": {"registry": {"high_risk": ["W-A"]}, "permits": [
+        {"type": "permit", "permit_id": "p-0", "work_id": "W-A", "family": "engine-beta", "role": "code", "exception_id": null},
+        {"type": "void", "permit_id": "p-0", "work_id": "W-A", "reason": "never_started"},
+        {"type": "permit", "permit_id": "p-0", "work_id": "W-A", "family": "engine-beta", "role": "code", "exception_id": null}]},
+      "stage": "permit",
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-PERMIT-FORMAT"], "missing_approval": null, "permit": null}
+    },
+    {
+      "id": "fail-permit-duplicate-id-on-linked-task",
+      "covers": ["fail-closed", "permit", "linked-set"],
+      "note": "重复的 permit_id 只要有一条落在关联任务上就按损坏拒绝，另一条属于不相关的任务也一样。",
+      "snapshot": {"registry": {"parents": {"W-A-CHILD": ["W-A"]}}, "permits": [
+        {"type": "permit", "permit_id": "p-9", "work_id": "W-C", "family": "engine-beta", "role": "code", "exception_id": null},
+        {"type": "permit", "permit_id": "p-9", "work_id": "W-A-CHILD", "family": "engine-beta", "role": "code", "exception_id": null}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-PERMIT-FORMAT"]}
+    },
+    {
+      "id": "fail-permit-duplicate-id-outside-set-skipped",
+      "covers": ["fail-closed", "permit", "linked-set"],
+      "note": "重复的 permit_id 只出现在不相关的任务上：只告警跳过，本关联集照常判定。",
+      "snapshot": {"permits": [
+        {"type": "permit", "permit_id": "p-9", "work_id": "W-C", "family": "engine-beta", "role": "code", "exception_id": null},
+        {"type": "permit", "permit_id": "p-9", "work_id": "W-C", "family": "engine-beta", "role": "code", "exception_id": null}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": true, "codes": [], "authors_before": [], "lock_before": {"state": "none", "family": null}}
     },
     {
       "id": "fail-run-row-unknown-family",
