@@ -21,10 +21,10 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 | --- | --- |
 | `evaluate(request, snapshot, policy, stage="early")` | 一次启动的判定；`stage` 为 early（早检，例外不比对提示摘要）或 permit（权威许可的判定，不核对运行标识与许可编号） |
 | `issue_permit(request, snapshot, policy, permit_id, at, entry)` | 权威许可的纯计算版本：放行时返回许可记录与 `permit_sha256`，拒绝时返回拒绝审计记录；不写任何文件。判定放行后再核对许可行本身，排在全部判定码之后：`run_id` 须为可用编号，否则 `AUTHOR-LAUNCH-DENIED`（reason 为 run-id）；`permit_id` 须为可用编号且未被 `snapshot.permits` 中任一行使用（作废记录、损坏行也算），否则 `AUTHOR-PERMIT-WRITE`（reason 为 permit-id） |
-| `permit_evidence(row, rows, records, require=False, outer_run_id=None)` | 一条运行记录的交付证据结论：verified、invalid、missing 或 legacy，附错误说明。v2 记录的 `run_id` 须为可用编号，两侧缺失不算一致；`outer_run_id` 是调用方已核对的外层运行标识，同样须可用；许可行格式、作废与编号冲突按启动判定的口径读取；写着该许可编号的损坏行，`work_id` 可读且是许可本任务以外的任务时跳过，属于许可本任务或读不出任务时判失败 |
+| `permit_evidence(row, rows, records, require=False, outer_run_id=None)` | 一条运行记录的交付证据结论：verified、invalid、missing 或 legacy，附错误说明。v2 记录的许可须是按当前策略完整签发的许可：字段与契约第八节一致、不缺不多，`policy` 为 author-launch/v2（启动判定仍把旧许可计作者）；`run_id` 须为可用编号，两侧缺失不算一致；`outer_run_id` 是调用方已核对的外层运行标识，同样须可用。写着该许可编号的每一行先按启动判定的口径读取，损坏行在核对唯一之前按任务归属处理：`work_id` 可读且是本记录与许可以外的任务时跳过，属于本任务或读不出任务时判失败；格式有效的同编号许可行不论属于哪个任务都只能有一条；作废与编号冲突同样按启动判定的口径 |
+| `run_document(document)` | 逐条核对向量文件，返回每条的编号、是否通过与不符的字段名 |
 
 可用编号：ASCII 字母或数字开头，其后为字母、数字或 `._-`，至多 128 个字符；`work_id`、`permit_id`、`run_id`、例外 id 都用这一语法。
-| `run_document(document)` | 逐条核对向量文件，返回每条的编号、是否通过与不符的字段名 |
 
 入参不会被修改。所有拒绝都带固定诊断码，异常输入一律默拒，不抛出异常（`stage` 取值非法除外，那是调用方错误）。
 
@@ -50,9 +50,9 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 | 字段 | 说明 |
 | --- | --- |
 | `registry` | 受管登记：`high_risk`、`parents`、`authors`、`writer_locks` |
-| `log_registry` | 不受信登记，字段同上；其中的写方锁与 `human` 作者会被拒绝 |
+| `log_registry` | 不受信登记，字段同上，只补 `parents` 关系与引擎作者；其中的写方锁与 `human` 作者会被拒绝，`high_risk` 不作风险分级依据 |
 | `runs` | 运行记录；读取 `work_id`、`engine`、`role`、`actual_engine_families`，其余字段忽略 |
-| `permits` | 许可账本中的许可与作废记录 |
+| `permits` | 许可账本中的许可与作废记录；作废记录须带契约第八节的全部字段，否则按损坏行读取 |
 | `adhoc` | 临时编号表：`{编号: {"day": 当日标识, "agent": 助手}}`；表外编号视为正式任务 |
 | `exceptions` | 受管例外文档，或 null |
 | `unavailable` | 读不到或取不到的项：registry、runs、permits、launch_lock、exceptions、permit_write、refusal_audit |
@@ -88,4 +88,4 @@ vectors    [{id, covers, note, policy?（浅覆盖共用策略）, snapshot, sta
 sequences  [{id, covers, note, policy?, snapshot, steps}]
 ```
 
-`expect` 中出现的键逐一与判定结果比较；`permit` 只比较给出的许可字段，为 null 表示不应签发许可。序列的步骤共用一份快照：带 `request` 的步骤是一次启动，权威许可放行时把许可追加进快照；`{"run": 运行记录}` 追加运行记录；`{"void": {"permit_id", "work_id"}}` 追加作废记录。要签发许可的权威许可步骤，`request` 须带 `run_id`；`permit_id` 省略时取 `p-〈编号〉`；它不是可用编号时（序列步骤的编号含 `#`，或编号超过 126 个字符），改取 `p-` 加编号 UTF-8 字节的 SHA-256（64 位小写十六进制），同一编号总得到同一个可用编号，报告的编号不变。默认编号同样须未被占用；显式给出的 `permit_id` 原样使用，无效或已被占用时照常拒绝。序列只模拟锁内串行，不代替真实并发或崩溃测试。
+`expect` 中出现的键逐一与判定结果比较；`permit` 只比较给出的许可字段，为 null 表示不应签发许可。序列的步骤共用一份快照：带 `request` 的步骤是一次启动，权威许可放行时把许可追加进快照；`{"run": 运行记录}` 追加运行记录；`{"void": {"permit_id", "work_id"}}` 是简写，追加一条字段齐全的作废记录：`run_id` 取快照中该编号第一条许可的 `run_id`，`reason` 为 never_started，`entry` 为 host，`voided_at` 为 2026-01-02T00:00:00+00:00；步骤中写明的字段（`run_id`、`reason`、`entry`、`voided_at`）优先，写成不合格式的值照样是损坏行。快照里直接写出的作废记录不经简写补全。要签发许可的权威许可步骤，`request` 须带 `run_id`；`permit_id` 省略时取 `p-〈编号〉`；它不是可用编号时（序列步骤的编号含 `#`，或编号超过 126 个字符），改取 `p-` 加编号 UTF-8 字节的 SHA-256（64 位小写十六进制），同一编号总得到同一个可用编号，报告的编号不变。默认编号同样须未被占用；显式给出的 `permit_id` 原样使用，无效或已被占用时照常拒绝。序列只模拟锁内串行，不代替真实并发或崩溃测试。

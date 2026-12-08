@@ -243,21 +243,27 @@ def _relations(registries):
     return relations
 
 
-def _valid_permit(record, families):
-    """A well-formed permit line (a dict) of one of FAMILIES; the launch and the delivery check read it alike."""
+def _valid_permit(record, families=None):
+    """A well-formed permit line (a dict) of one of FAMILIES, or of any usable family name when FAMILIES is None (the
+    delivery check reads no policy); the launch and the delivery check read it alike. A line issued before run ids
+    were required is well formed too, so the launch keeps counting it as an author."""
     # FAMILIES is a tuple: membership never hashes an untrusted value.
     keys = set(record)
     return (record.get("type") == "permit"
             and {"type", "permit_id", "work_id", "family", "role", "exception_id"} <= keys <= set(PERMIT_FIELDS)
-            and _name(record["permit_id"]) and _name(record["work_id"]) and record["family"] in families
+            and _name(record["permit_id"]) and _name(record["work_id"])
+            and (_name(record["family"]) if families is None else record["family"] in families)
             and record["role"] in ROLES and (record["exception_id"] is None or _name(record["exception_id"])))
 
 
 def _valid_void(record):
-    """A well-formed void line (a dict); the launch and the delivery check read it alike."""
-    keys = set(record)
-    return (record.get("type") == "void" and {"type", "permit_id", "work_id", "reason"} <= keys <= set(VOID_FIELDS)
-            and _name(record["permit_id"]) and _name(record["work_id"]) and record["reason"] == "never_started")
+    """A complete void line (a dict): every field of section 8 and nothing else, usable ids, reason never_started, a
+    single-line entry label and a time with its zone. The launch and the delivery check read it alike; any other
+    void is a damaged line and voids nothing."""
+    return (record.get("type") == "void" and set(record) == set(VOID_FIELDS)
+            and all(_name(record[key]) for key in ("permit_id", "run_id", "work_id"))
+            and record["reason"] == "never_started" and _single_line(record["entry"])
+            and _instant(record["voided_at"]) is not None)
 
 
 def _valid_record(record, families):
@@ -355,7 +361,8 @@ def _view(request, snapshot, policy, warnings):
 
 
 def _risk(request, ids, registries, policy):
-    registered = ids & {wid for document, _ in registries for wid in document.get("high_risk", [])}
+    # Only the managed registry classifies risk; the log directory's may add relations and engine authors, no more.
+    registered = ids & {wid for document, trusted in registries if trusted for wid in document.get("high_risk", [])}
     risk = request["risk"]
     if request["role"] == "review" and not risk:
         _deny("risk-required")
@@ -672,19 +679,26 @@ def issue_permit(request, snapshot, policy, permit_id, at=DEFAULT_AT, entry="hos
             "audit_written": None}
 
 
+def _issued_v2(permit):
+    """Whether a permit line is one issue_permit writes under the current policy: every field of section 8, nothing
+    else, and policy author-launch/v2. The launch still counts older lines; only a v2 delivery needs this."""
+    return set(permit) == set(PERMIT_FIELDS) and permit["policy"] == POLICY
+
+
 def permit_evidence(row, rows, records, require=False, outer_run_id=None):
     """(status, errors) of one run record's launch permit, for a delivery check.
 
-    A v2 row names exactly one permit, by id and digest: a permit line well formed as at launch, of the row's own
-    task, family and role, and of the row's own run (or of OUTER_RUN_ID, the outer run an isolated entry signed
-    for, once the caller has verified it). The row's run id must be usable: two missing ids never match. No other
-    row may name the permit. Other lines with its id are read as at launch: only a well-formed never_started void
-    of the same task, after the permit, voids it (and a voided permit cannot stand behind a recorded run); such a
-    void of another task is an id collision. A damaged line naming the id is skipped only when its task is readable
-    and another one, as the launch skips one outside its set; of the permit's own task, or of no readable task, it
-    fails. No registry is read here, so any other task counts: damage on a linked one is the next launch's to
-    refuse. The actual families are the permit's one family. Older rows are legacy: reported, and failed only
-    with REQUIRE."""
+    A v2 row names exactly one permit, by id and digest: a complete permit line of the current policy, of the
+    row's own task, family and role, and of the row's own run (or of OUTER_RUN_ID, the outer run an isolated entry
+    signed for, once the caller has verified it). The row's run id must be usable: two missing ids never match. No
+    other row may name the permit. Every line with its id is first read as at launch. A damaged one is attributed
+    to its task before anything is counted: skipped when its task is readable and another one, as the launch skips
+    one outside its set; failed when of the row's or the permit's task, or of no readable task. No registry is read
+    here, so any other task counts: damage on a linked one is the next launch's to refuse. Well-formed permit lines
+    with the id are then unique across the whole ledger, whatever their task. Only a complete never_started void of
+    the same task, after the permit, voids it (and a voided permit cannot stand behind a recorded run); such a void
+    of another task is an id collision. The actual families are the permit's one family. Older rows are legacy:
+    reported, and failed only with REQUIRE."""
     if not isinstance(row, dict) or not isinstance(rows, list):
         return "invalid", ["run record unreadable"]
     if row.get("author_launch_policy") != POLICY:
@@ -692,11 +706,18 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None):
     permit_id = row.get("launch_permit_id")
     if not _name(permit_id):
         return "missing", ["launch permit missing"]
-    if not isinstance(records, list) or not all(isinstance(r, dict) and "type" in r for r in records):
+    if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
         return "invalid", ["launch permit ledger unreadable"]
-    issued = [i for i, r in enumerate(records) if r["type"] == "permit" and r.get("permit_id") == permit_id]
+    naming = [(i, r) for i, r in enumerate(records) if r.get("permit_id") == permit_id]
+    issued = [i for i, r in naming if _valid_permit(r)]
+    tasks = [records[i]["work_id"] for i in issued] + ([row["work_id"]] if _name(row.get("work_id")) else [])
+    damaged = any(not _valid_permit(r) and not _valid_void(r) and (not _name(r.get("work_id")) or r["work_id"] in tasks)
+                  for _, r in naming)
     if len(issued) != 1:
-        return ("missing", ["launch permit missing"]) if not issued else ("invalid", ["launch permit not unique"])
+        if not issued and not damaged:
+            return "missing", ["launch permit missing"]
+        return "invalid", ((["launch permit not unique"] if issued else [])
+                           + (["launch permit named by a damaged ledger line"] if damaged else []))
     index, = issued
     permit = records[index]
     errors = []
@@ -709,24 +730,21 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None):
     if not (_valid_permit(permit, family)
             and (permit["work_id"], permit["role"]) == (row.get("work_id"), row.get("role"))):
         errors.append("launch permit identity mismatch")
+    if not _issued_v2(permit):
+        errors.append("launch permit not issued under author-launch/v2")
     run_id = row.get("run_id")
     if not _name(run_id):
         errors.append("run id missing")
     elif permit.get("run_id") != run_id and not (_name(outer_run_id) and permit.get("run_id") == outer_run_id):
         errors.append("launch permit run mismatch")
-    # Another permit line with this id was refused above; every other line with it is a void or damaged. A damaged
-    # line that plainly names another task is skipped, as at launch: it neither voids this permit nor can be this
-    # run's. One of the permit's own task, or whose task cannot be read, is never skipped.
-    others = [(i, r) for i, r in enumerate(records) if i != index and r.get("permit_id") == permit_id]
-    damaged = [r for _, r in others if not _valid_void(r)]
-    if any(not _name(r.get("work_id")) or r["work_id"] == permit.get("work_id") for r in damaged):
+    if damaged:
         errors.append("launch permit named by a damaged ledger line")
-    later = [r["work_id"] for i, r in others if i > index and _valid_void(r)]
-    if any(work_id != permit.get("work_id") for work_id in later):
+    later = [r["work_id"] for i, r in naming if i > index and _valid_void(r)]
+    if any(work_id != permit["work_id"] for work_id in later):
         errors.append("launch permit not unique")
-    if permit.get("work_id") in later:
+    if permit["work_id"] in later:
         errors.append("launch permit voided but the run is recorded")
-    if row.get("actual_engine_families") != [permit.get("family")]:
+    if row.get("actual_engine_families") != [permit["family"]]:
         errors.append("actual engine families differ from the launch permit")
     return ("invalid" if errors else "verified"), errors
 
@@ -753,6 +771,19 @@ def _default_permit_id(label):
     sequence step's #, an id over 126 characters) p- and the SHA-256 of LABEL, usable and fixed for that label."""
     candidate = "p-" + label
     return candidate if _name(candidate) else "p-" + hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def _void_line(shorthand, ledger):
+    """The complete void a sequence step's {"void": {permit_id, work_id}} stands for: the run id of the first permit
+    line with that id in LEDGER, entry host and the fixed time. Fields the step states win, damaged ones included."""
+    if not isinstance(shorthand, dict):
+        raise ValueError("void step")
+    permit_id = shorthand.get("permit_id")
+    runs = [line.get("run_id") for line in ledger if isinstance(line, dict) and line.get("type") == "permit"
+            and _name(permit_id) and line.get("permit_id") == permit_id]
+    return {"type": "void", "permit_id": permit_id, "run_id": runs[0] if runs else None,
+            "work_id": shorthand.get("work_id"), "reason": "never_started", "entry": "host", "voided_at": DEFAULT_AT,
+            **shorthand}
 
 
 def _launch(step, snapshot, policy, label):
@@ -790,7 +821,7 @@ def run_document(document):
                 snapshot["runs"].append(copy.deepcopy(step["run"]))
                 continue
             if "void" in step:
-                snapshot["permits"].append({"type": "void", "reason": "never_started", **step["void"]})
+                snapshot["permits"].append(_void_line(step["void"], snapshot["permits"]))
                 continue
             result, out = _launch(step, snapshot, policy, label)
             if out and out["permit"]:
