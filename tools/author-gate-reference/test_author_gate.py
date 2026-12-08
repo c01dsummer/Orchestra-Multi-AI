@@ -178,6 +178,8 @@ def linked_digest(ids):
 
 # A ledger line is JSON text: an escaped lone surrogate parses into a string no UTF-8 encoder accepts.
 LONE_SURROGATES = (json.loads('"\\ud800"'), json.loads('"\\udfff"'))
+# What a lenient JSON reader makes of NaN, Infinity and -Infinity: numbers strict JSON has no form for.
+NON_FINITE = tuple(json.loads(token) for token in ("NaN", "Infinity", "-Infinity"))
 
 
 def lenient_digests(record):
@@ -187,6 +189,15 @@ def lenient_digests(record):
     digests = {errors: hashlib.sha256(text.encode("utf-8", errors)).hexdigest()
                for errors in ("surrogatepass", "replace", "backslashreplace")}
     return {**digests, "ascii-escaped": hashlib.sha256(escaped.encode("ascii")).hexdigest()}
+
+
+def strict_form(value):
+    """VALUE's canonical JSON held to strict JSON and UTF-8 (contract section 8) as bytes, or None when it has none."""
+    try:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return text.encode("utf-8")
+    except (TypeError, ValueError):
+        return None
 
 
 def run_child(*args):
@@ -2388,6 +2399,177 @@ class PermitContentTests(unittest.TestCase):
         for options in self.OPTIONS:
             with self.subTest(options=sorted(options)):
                 self.assertEqual(gate.permit_evidence(row, [row], [permit], **options), ("verified", []))
+
+
+class CanonicalBytesTests(unittest.TestCase):
+    """Issuance and delivery hold a permit to one form, its canonical JSON as strict UTF-8 (contract sections 4 step 12,
+    8 and 10): content with no such bytes (a lone surrogate, a non-finite number) is never signed or verified, and no
+    refusal audit carries it. A launch admitted but for such content is refused with no permit, digest, lock or
+    consumed approval; one refused for anything else keeps its codes. Ordinary UTF-8 keeps the bytes it was signed
+    over."""
+
+    AT = "2026-01-02T00:00:00+00:00"
+    NOT_ENCODABLE = "launch permit not encodable"
+
+    def launches(self):
+        """admitted_launches() and the registered original writer resuming, each admitted as it stands."""
+        resume = ("resume", writer("engine-alpha"), both_wrote(writer_locks={"W-A": "engine-alpha"}))
+        return admitted_launches() + [resume]
+
+    def offenders(self):
+        """(label, request fields, entry): one value with no strict UTF-8 JSON form where the permit records it."""
+        cases = [("entry %r" % number, {}, number) for number in NON_FINITE]
+        for lone in LONE_SURROGATES:
+            name = "U+%04X" % ord(lone)
+            cases += [("model " + name, {"model": "alpha-code" + lone}, "host"),
+                      ("auth_resolved " + name, {"auth_resolved": "档位-" + lone}, "host"),
+                      ("entry " + name, {}, "宿主" + lone)]
+        return cases
+
+    def test_issuance_refuses_what_it_cannot_sign_and_delivery_never_verifies_it(self):
+        for launch, req, snapshot in self.launches():
+            control = gate.issue_permit(req, snapshot, policy(), "p-1", self.AT, "host")
+            self.assertIsNotNone(control["permit"], control["result"]["codes"])
+            for label, fields, entry in self.offenders():
+                with self.subTest(launch=launch, value=label):
+                    out = gate.issue_permit({**req, **fields}, snapshot, policy(), "p-1", self.AT, entry)
+                    result = out["result"]
+                    self.assertEqual((out["permit"], out["permit_sha256"], out["audit_written"]), (None, None, True))
+                    self.assertEqual((result["allowed"], result["codes"], result["missing_approval"],
+                                      result["affects_lock"], result["exception_id"]),
+                                     (False, ["AUTHOR-PERMIT-WRITE"], None, False, None))
+                    self.assertEqual(out["refusal"]["codes"], ["AUTHOR-PERMIT-WRITE"])
+                    self.assertIsNotNone(strict_form(out["refusal"]))
+                    # The line a lenient writer would have appended verifies under no digest it could carry.
+                    line = {**control["permit"], **fields, "entry": entry}
+                    for how, digest in {"as issued": control["permit_sha256"], **lenient_digests(line)}.items():
+                        row = dict(run_row(control), launch_permit_sha256=digest)
+                        status, errors = gate.permit_evidence(row, [row], [line])
+                        self.assertEqual(status, "invalid", how)
+                        self.assertIn(self.NOT_ENCODABLE, errors, how)
+
+    def test_a_launch_refused_otherwise_keeps_its_codes_and_a_representable_audit(self):
+        lone, (nan, inf, _) = LONE_SURROGATES[0], NON_FINITE
+        alpha, write = writer("engine-alpha"), "AUTHOR-PERMIT-WRITE"
+        mismatch = ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-SECOND-FAMILY"]
+        # (label, request, snapshot, permit_id, at, entry, codes, reason): the refusal each launch had all along.
+        cases = [("decision, entry", alpha, beta_wrote(), "p-1", self.AT, nan, mismatch, None),
+                 ("decision, model", {**alpha, "model": "alpha-code" + lone}, beta_wrote(), "p-1", self.AT, "host",
+                  mismatch, None),
+                 ("unprovable model", writer("engine-gamma", model="gamma-code" + lone),
+                  {"registry": {"high_risk": ["W-A"]}}, "p-1", self.AT, "host", ["AUTHOR-FAMILY-UNPROVABLE"], None),
+                 ("request, auth_resolved", {**alpha, "auth_resolved": nan}, {}, "p-1", self.AT, lone,
+                  ["AUTHOR-LAUNCH-DENIED"], "request"),
+                 ("request, model", {**alpha, "model": inf}, {}, "p-1", self.AT, "host", ["AUTHOR-LAUNCH-DENIED"],
+                  "request"),
+                 ("exception id", {**alpha, "exception_id": "EXC-" + lone}, {}, "p-1", self.AT, "host",
+                  ["AUTHOR-EXCEPTION-FORMAT"], None),
+                 ("ledger unwritable", alpha, {"unavailable": ["permit_write"]}, "p-1", self.AT, lone, [write], None),
+                 ("run id", {**alpha, "run_id": "run-" + lone}, {}, "p-1", self.AT, nan, ["AUTHOR-LAUNCH-DENIED"],
+                  "run-id"),
+                 ("no run id, model", without_run_id({**alpha, "model": "alpha-code" + lone}), {}, "p-1", self.AT,
+                  "host", ["AUTHOR-LAUNCH-DENIED"], "run-id"),
+                 ("permit id taken", {**alpha, "auth_resolved": "pool-" + lone},
+                  {"permits": [permit_line("p-1", "W-C")]}, "p-1", self.AT, "host", [write], "permit-id"),
+                 ("permit id unusable", alpha, {}, "p-" + lone, self.AT, nan, [write], "permit-id"),
+                 ("issued at", alpha, {}, "p-1", nan, "host", [write], "issued-at"),
+                 ("issued at, surrogate", alpha, {}, "p-1", self.AT + lone, "host", [write], "issued-at")]
+        for label, req, snapshot, permit_id, at, entry, codes, reason in cases:
+            with self.subTest(case=label):
+                out = gate.issue_permit(req, snapshot, policy(), permit_id, at, entry)
+                result, refusal = out["result"], out["refusal"]
+                self.assertEqual((out["permit"], out["permit_sha256"], result["codes"], result["reason"]),
+                                 (None, None, codes, reason))
+                self.assertEqual((refusal["code"], refusal["codes"], out["audit_written"]), (codes[0], codes, True))
+                self.assertIsNotNone(strict_form(refusal))
+                # What has a strict form is still recorded as given.
+                given = {"ts": at, "entry": entry, "run_id": req.get("run_id"), "exception_id": req.get("exception_id")}
+                for key, value in given.items():
+                    if isinstance(value, str) and strict_form(value) is not None:
+                        self.assertEqual(refusal[key], value, key)
+
+    def test_an_early_refusal_audit_written_by_the_caller_stays_representable(self):
+        lone, nan = LONE_SURROGATES[0], NON_FINITE[0]
+        req = writer("engine-alpha", run_id="run-" + lone, exception_id="EXC-" + lone, model="alpha-code" + lone)
+        result = gate.evaluate(req, beta_wrote(), policy())
+        self.assertEqual(result["codes"],
+                         ["AUTHOR-EXCEPTION-FORMAT", "AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-SECOND-FAMILY"])
+        self.assertIsNotNone(strict_form(result))
+        for at, entry in ((self.AT, nan), (nan, "early"), (self.AT + lone, "early" + lone)):
+            with self.subTest(at=repr(at), entry=repr(entry)):
+                refusal = gate.refusal_record(req, result, at, entry)
+                self.assertEqual((refusal["code"], refusal["codes"]), (result["code"], result["codes"]))
+                self.assertIsNotNone(strict_form(refusal))
+
+    def test_delivery_never_verifies_a_non_finite_number_that_launch_still_counts(self):
+        out = gate.issue_permit(writer("engine-beta", run_id="run-b", model="beta-code", auth_resolved="pool-b"), {},
+                                policy(), "p-1")
+        permit, row = out["permit"], run_row(out)
+        legacy = without(row, "author_launch_policy")
+        for number in NON_FINITE:
+            lines = [("%s %r" % (field, number), {**permit, field: number})
+                     for field in ("model", "auth_resolved", "entry")]
+            lines += [("authors_before %r" % number, {**permit, "authors_before": [number]}),
+                      ("lock_before %r" % number, {**permit, "lock_before": {"state": "none", "family": number}})]
+            for label, line in lines:
+                for how, digest in {"as issued": out["permit_sha256"], **lenient_digests(line)}.items():
+                    claimed = dict(row, launch_permit_sha256=digest)
+                    for options in PermitContentTests.OPTIONS:
+                        with self.subTest(value=label, digest=how, options=sorted(options)):
+                            status, errors = gate.permit_evidence(claimed, [claimed], [line], **options)
+                            self.assertEqual(status, "invalid")
+                            self.assertIn(self.NOT_ENCODABLE, errors)
+                with self.subTest(value=label, stage="launch"):
+                    # Launch reads the line as before: engine-beta wrote W-A and holds its lock. Legacy stays legacy.
+                    result = gate.evaluate(writer("engine-alpha"), {"permits": [line]}, policy(), "permit")
+                    self.assertEqual((result["codes"], result["authors_before"]),
+                                     (["AUTHOR-LOCK-MISMATCH"], ["engine-beta"]))
+                    self.assertEqual(gate.permit_evidence(legacy, [legacy], [line]), ("legacy", []))
+
+    def test_ordinary_utf8_keeps_the_bytes_it_is_signed_over(self):
+        # The canonical form itself: keys sorted, no spaces, UTF-8 as is, a character outside the BMP included.
+        record = {"z": None, "entry": "宿主入口", "model": "模型-\U0001D538", "n": [1, 2.5, True]}
+        expected = '{"entry":"宿主入口","model":"模型-\U0001D538","n":[1,2.5,true],"z":null}'.encode("utf-8")
+        self.assertEqual(gate.permit_sha256(record), hashlib.sha256(expected).hexdigest())
+        out = gate.issue_permit(writer("engine-beta", run_id="run-b", model="模型-\U0001D538", auth_resolved="档位-乙"), {},
+                                policy(), "p-1", self.AT, "宿主入口")
+        permit = out["permit"]
+        self.assertIsNotNone(permit, out["result"]["codes"])
+        self.assertEqual(out["permit_sha256"], hashlib.sha256(strict_form(permit)).hexdigest())
+        row = run_row(out)
+        # Raw UTF-8 or a JSON writer's \u escapes (a surrogate pair for U+1D538), the line reads back as issued.
+        for text in (strict_form(permit).decode("utf-8"), json.dumps(permit)):
+            with self.subTest(escaped=text.isascii()):
+                self.assertEqual(gate.permit_evidence(row, [row], [strict_json(text)], families=FAMILIES),
+                                 ("verified", []))
+        refused = gate.issue_permit(writer("engine-alpha", run_id="run-a"), beta_wrote(), policy(), "p-2", self.AT,
+                                    "宿主入口")
+        self.assertEqual((refused["refusal"]["ts"], refused["refusal"]["entry"]), (self.AT, "宿主入口"))
+        self.assertIsNotNone(strict_form(refused["refusal"]))
+
+    def test_public_digests_keep_their_bytes_and_have_none_for_unencodable_content(self):
+        # The bytes approvals and earlier permits name the linked set by: the sorted ids as a JSON array, as before.
+        self.assertEqual(gate.linked_ids_sha256({"W-B", "W-A"}), hashlib.sha256(b'["W-A", "W-B"]').hexdigest())
+        for value in (*NON_FINITE, "W-A" + LONE_SURROGATES[0]):
+            for name, function, argument in (("permit_sha256", gate.permit_sha256, {"type": "permit", "entry": value}),
+                                             ("linked_ids_sha256", gate.linked_ids_sha256, [value])):
+                with self.subTest(function=name, value=repr(value)):
+                    try:
+                        digest = function(argument)
+                    except (TypeError, ValueError):
+                        digest = None
+                    self.assertIsNone(digest)
+
+    def test_a_sequence_step_it_cannot_sign_appends_and_consumes_nothing(self):
+        consume = writer("engine-alpha", exception_id="EXC-W-A-1", now=self.AT,
+                         input_sha256=approval("EXC-W-A-1")["input_sha256"])
+        steps = [{"stage": "permit", "request": {**consume, "auth_resolved": "pool-" + LONE_SURROGATES[0]},
+                  "expect": {"allowed": False, "code": "AUTHOR-PERMIT-WRITE", "exception_id": None, "permit": None}},
+                 {"stage": "permit", "request": consume,
+                  "expect": {"allowed": True, "exception_id": "EXC-W-A-1", "permit": {"exception_id": "EXC-W-A-1"}}}]
+        document = {**vectors(), "vectors": [], "sequences": [
+            {"id": "unsignable", "snapshot": sequence(EXCEPTION_SEQUENCE)["snapshot"], "steps": steps}]}
+        self.assertEqual(gate.run_document(document), [("unsignable#1", True, []), ("unsignable#2", True, [])])
 
 
 class InterfaceDocumentationTests(unittest.TestCase):
