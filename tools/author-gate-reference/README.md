@@ -21,7 +21,7 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 | --- | --- |
 | `evaluate(request, snapshot, policy, stage="early")` | 一次启动的判定；`stage` 为 early（早检，例外不比对提示摘要）或 permit（权威许可的判定，不核对运行标识、许可编号与签发时间） |
 | `issue_permit(request, snapshot, policy, permit_id, at, entry)` | 权威许可的纯计算版本：放行时返回许可记录与 `permit_sha256`，拒绝时返回拒绝审计记录；不写任何文件。判定放行后再按序核对许可行本身，排在全部判定码之后：`run_id` 须为可用编号，否则 `AUTHOR-LAUNCH-DENIED`（reason 为 run-id）；`permit_id` 须为可用编号且未被 `snapshot.permits` 中任一行使用（作废记录、损坏行也算），否则 `AUTHOR-PERMIT-WRITE`（reason 为 permit-id）；`at`（按原样写入 `issued_at`，默认 2026-01-02T00:00:00+00:00）须为带时区的时间（见下文），否则 `AUTHOR-PERMIT-WRITE`（reason 为 issued-at） |
-| `permit_evidence(row, rows, records, require=False, outer_run_id=None, families=None)` | 一条运行记录的交付证据结论：verified、invalid、missing 或 legacy，附错误说明。v2 记录的许可须是按当前策略完整签发的许可：字段与契约第八节一致、不缺不多，`policy` 为 author-launch/v2，`risk` 为 normal 或 high，`issued_at` 带时区（启动判定仍把旧许可计作者）；`run_id` 须为可用编号，两侧缺失不算一致；`outer_run_id` 是调用方已核对的外层运行标识，同样须可用。写着该许可编号的每一行先按启动判定的口径读取：给出 `families`（受管策略的家族列表，列表或元组）时许可行的家族须在其中，否则是损坏行，与启动判定相同；省略时任何可用家族名都按许可行读取，唯一性核对更保守；需要读账本时，`families` 不是有效的家族列表（非空、可用编号、不重复、不含 human）即判 invalid。损坏行在核对唯一之前按任务归属处理：`work_id` 可读且是本记录与许可以外的任务时跳过，属于本任务或读不出任务时判失败；格式有效的同编号许可行不论属于哪个任务都只能有一条。许可之后的完整 void：任务与运行标识都与许可相同时作废许可（判失败）；其他任务的是编号冲突（判失败）；同一任务、运行标识不同的不作废许可，但同样判失败 |
+| `permit_evidence(row, rows, records, require=False, outer_run_id=None, families=None)` | 一条运行记录的交付证据结论：verified、invalid、missing 或 legacy，附错误说明。v2 记录的许可须是按当前策略完整签发的许可：字段与契约第八节一致、不缺不多，`policy` 为 author-launch/v2，`risk` 为 normal 或 high，`linked_ids_sha256` 为 64 位小写十六进制，`issued_at` 带时区（启动判定仍把旧许可计作者）；许可内容写不成规范 JSON 的 UTF-8 字节（如含孤立代理字符）时判 invalid（launch permit not encodable），不抛出异常；`run_id` 须为可用编号，两侧缺失不算一致；`outer_run_id` 是调用方已核对的外层运行标识，同样须可用。写着该许可编号的每一行先按启动判定的口径读取：给出 `families`（受管策略的家族列表，列表或元组）时许可行的家族须在其中，否则是损坏行，与启动判定相同；省略时任何可用家族名都按许可行读取，唯一性核对更保守；需要读账本时，`families` 不是有效的家族列表（非空、可用编号、不重复、不含 human）即判 invalid。损坏行在核对唯一之前按任务归属处理：`work_id` 可读且是本记录与许可以外的任务时跳过，属于本任务或读不出任务时判失败；格式有效的同编号许可行不论属于哪个任务都只能有一条。许可之后的完整 void：任务与运行标识都与许可相同时作废许可（判失败）；其他任务的是编号冲突（判失败）；同一任务、运行标识不同的不作废许可，但同样判失败 |
 | `run_document(document)` | 逐条核对向量文件，返回每条的编号、是否通过与不符的字段名 |
 
 可用编号：ASCII 字母或数字开头，其后为字母、数字或 `._-`，至多 128 个字符；`work_id`、`permit_id`、`run_id`、例外 id 都用这一语法。
@@ -52,7 +52,7 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 | 字段 | 说明 |
 | --- | --- |
 | `registry` | 受管登记：`high_risk`、`parents`、`authors`、`writer_locks` |
-| `log_registry` | 不受信登记，字段同上，只补 `parents` 关系与引擎作者；其中的写方锁与 `human` 作者会被拒绝，`high_risk` 不作风险分级依据 |
+| `log_registry` | 不受信登记，字段同上，只补 `parents` 关系与引擎作者；其中的写方锁与 `human` 作者会被拒绝，`high_risk` 不作风险分级依据；它补的关系与作者照样计入关联集与作者，但不作原写家续写的依据：续写只认受管登记的 `parents` 连到本任务的编号上的受管写方锁，以及那里由受管登记、运行记录与未作废许可记下的作者（契约第五节） |
 | `runs` | 运行记录；读取 `work_id`、`engine`、`role`、`actual_engine_families`，其余字段忽略 |
 | `permits` | 许可账本中的许可与作废记录；作废记录须带契约第八节的全部字段，否则按损坏行读取；完整的作废记录只作废在它之前、`work_id` 相同且 `run_id` 等于许可可用 `run_id` 的那条许可，没有可用 `run_id` 的旧许可不会被作废 |
 | `adhoc` | 临时编号表：`{编号: {"day": 当日标识, "agent": 助手}}`；表外编号视为正式任务 |
@@ -64,7 +64,7 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 | 字段 | 说明 |
 | --- | --- |
 | `engine`、`role`、`work_id` | 家族、角色（code、other、review）、规范任务编号 |
-| `risk` | 自报风险 normal 或 high；写了其他值即拒绝（reason 为 risk-invalid），受管登记为高风险时也一样；非复审启动可省略或写 null（由受管登记定级，未登记高风险为 normal），写空字符串则算写了其他值，同样拒绝；复审省略、写 null 或空字符串都按未写风险拒绝（reason 为 risk-required） |
+| `risk` | 自报风险，字符串 normal 或 high；写了其他字符串即拒绝（reason 为 risk-invalid），受管登记为高风险时也一样；不是字符串的值（数字、布尔值、列表等，复审也一样）按请求取值非法拒绝（reason 为 request），先于风险判定；非复审启动可省略或写 null（由受管登记定级，未登记高风险为 normal），写空字符串则算写了其他值，同样拒绝；复审省略、写 null 或空字符串都按未写风险拒绝（reason 为 risk-required） |
 | `model`、`harness` | 解析后的模型名与入口；早检时模型可为空 |
 | `agent`、`today` | 发起助手与受管时区的当日标识，用于临时编号 |
 | `ack` | 知情声明 |

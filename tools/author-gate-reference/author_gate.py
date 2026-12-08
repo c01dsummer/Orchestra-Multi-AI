@@ -309,8 +309,26 @@ def active_permits(records):
     return [permit for key, permit in permits.items() if key not in voided]
 
 
+def _authors(ids, registries, runs, permits):
+    """The authors of IDS: REGISTRIES' entries, every non-review run (failed, empty and timed-out alike) and every
+    non-review permit of PERMITS (the active ones)."""
+    authors = set()
+    for document, _ in registries:
+        for wid in ids:
+            authors.update(document.get("authors", {}).get(wid, []))
+    for row in runs:
+        if _name(row.get("work_id")) and row["work_id"] in ids and row.get("role") != "review":
+            authors.add(row["engine"])
+            authors.update(row.get("actual_engine_families") or [])
+    for permit in permits:
+        if permit["work_id"] in ids and permit["role"] != "review":
+            authors.add(permit["family"])
+    return frozenset(authors)
+
+
 def _view(request, snapshot, policy, warnings):
-    """(ids, authors, registered writer locks, registries) of the linked task set; every ledger line is a dict."""
+    """(ids, authors, registered writer locks, trusted evidence, registries) of the linked task set; every ledger line
+    is a dict. The trusted evidence is what alone may let the original writer resume (launch_decision)."""
     families = tuple(policy["families"])
     unavailable = snapshot["unavailable"]
     if "launch_lock" in unavailable:
@@ -375,19 +393,17 @@ def _view(request, snapshot, policy, warnings):
     if any(HUMAN in document.get("authors", {}).get(wid, []) for document, trusted in registries if not trusted
            for wid in ids):
         _deny("human-author-untrusted")
-    authors = set()
-    for document, _ in registries:
-        for wid in ids:
-            authors.update(document.get("authors", {}).get(wid, []))
-    for row in runs:
-        if _name(row.get("work_id")) and row["work_id"] in ids and row.get("role") != "review":
-            authors.add(row["engine"])
-            authors.update(row.get("actual_engine_families") or [])
-    for permit in active_permits(records):
-        if permit["work_id"] in ids and permit["role"] != "review":
-            authors.add(permit["family"])
+    permits = active_permits(records)
+    authors = _authors(ids, registries, runs, permits)
     registered = {wid: family for wid, family in registries[1][0].get("writer_locks", {}).items() if wid in ids}
-    return ids, frozenset(authors), registered, registries
+    # Trusted evidence of this very task: the tasks the managed registry's own parents link to it, the writer locks
+    # it registers on them, and the authors it, the runs and the permits record on them. A link or an author only the
+    # log registry states still counts above, where it can only refuse.
+    managed = [entry for entry in registries if entry[1]]
+    trusted_ids = linked_ids(request["work_id"], _relations(managed))
+    trusted = (frozenset(registered[wid] for wid in trusted_ids if wid in registered),
+               _authors(trusted_ids, managed, runs, permits))
+    return ids, authors, registered, trusted, registries
 
 
 def _risk(request, ids, registries, policy):
@@ -432,11 +448,12 @@ def writer_lock(authors, registered):
     return UNKNOWN, None
 
 
-def launch_decision(engine, role, risk, model, harness, authors, registered, policy, exception=None):
+def launch_decision(engine, role, risk, model, harness, authors, registered, policy, exception=None, trusted=None):
     """{allowed, codes, lock}: every violated rule in order, the first one reported. A review takes no lock and
     adds no author; only its family is checked here, and the review gate decides the rest. A declaration (ack)
     is never an input here. REGISTERED holds only the managed registry's writer locks of the linked set, never a
-    derived or untrusted one."""
+    derived or untrusted one. TRUSTED is (registered lock families, authors) of the tasks the managed registry's own
+    parents link to this one; None is no trusted evidence, and then no original writer resumes."""
     authors = frozenset(authors)
     lock = writer_lock(authors, registered)
     resolved = model_family(model, policy)
@@ -457,10 +474,14 @@ def launch_decision(engine, role, risk, model, harness, authors, registered, pol
     elif state == LOCKED and engine != family and not (exception and exception["lock_exception"]):
         codes.append("AUTHOR-LOCK-MISMATCH")
     pair = set(policy["high_risk_pair"])
-    # Once both pair families wrote, only the original writer may resume, and only on the managed registry's
-    # word: one registered writer for the whole linked set, a pair family already recorded as an author, and
-    # this launch that family alone. The other family cannot take over this way; no author becomes a reviewer.
-    resumes = set(registered.values()) == {engine} and families == {engine} and engine in pair & authors
+    # Once both pair families wrote, only the original writer may resume, and only on trusted evidence of this task:
+    # one registered writer for the whole linked set, registered on a task the managed parents link to this one, a
+    # pair family recorded there as an author, and this launch that family alone. A link or author only the log
+    # registry states may add a refusal, never this admission. The other family cannot take over this way; no author
+    # becomes a reviewer.
+    locks, writers = trusted or (frozenset(), frozenset())
+    resumes = (set(registered.values()) == {engine} and engine in locks and families == {engine}
+               and engine in pair & writers)
     if risk == "high" and pair <= (authors | families) and not exception:
         if not pair <= authors:
             codes.append("AUTHOR-LAUNCH-SECOND-FAMILY")
@@ -608,14 +629,14 @@ def evaluate(request, snapshot, policy, stage="early"):
                 raise _Refusal(["PROBE-IDENTITY"])
             if request["ack"]:
                 _deny("review-ack")
-        ids, authors, registered, registries = _view(request, snapshot, policy, warnings)
+        ids, authors, registered, trusted, registries = _view(request, snapshot, policy, warnings)
         lock = writer_lock(authors, registered)
         facts.update(linked_ids=sorted(ids), authors_before=sorted(authors),
                      lock_before={"state": lock[0], "family": lock[1]})
         facts["risk"] = risk = _risk(request, ids, registries, policy)
         decide = lambda exception=None: launch_decision(
             request["engine"], request["role"], risk, request["model"], request["harness"], authors, registered,
-            policy, exception)
+            policy, exception, trusted)
         if request["role"] == "review":
             # The resolved model must be the engine's family before the review gate can judge that family; then
             # the review gate under the same snapshot: no author may review, nor a family the authors do not allow.
@@ -733,7 +754,10 @@ def _issued_v2(permit):
     """Whether a permit line is one issue_permit writes under the current policy: every field of section 8, nothing
     else, policy author-launch/v2, risk normal or high and an issuance time with its zone. The launch still counts
     older lines, whatever their risk and issued_at; only a v2 delivery needs this."""
+    # Its linked-set digest has the SHA-256 shape too (64 lowercase hex); the launch never reads it.
+    digest = permit.get("linked_ids_sha256")
     return (set(permit) == set(PERMIT_FIELDS) and permit["policy"] == POLICY
+            and isinstance(digest, str) and DIGEST.fullmatch(digest) is not None
             and permit["risk"] in ("normal", "high") and _instant(permit["issued_at"]) is not None)
 
 
@@ -783,7 +807,15 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None, famili
     errors = []
     if sum(isinstance(r, dict) and r.get("launch_permit_id") == permit_id for r in rows) != 1:
         errors.append("launch permit named by several runs")
-    if permit_sha256(permit) != row.get("launch_permit_sha256"):
+    try:
+        digest = permit_sha256(permit)
+    except (TypeError, ValueError, RecursionError):
+        # Content its canonical JSON cannot carry as UTF-8 (a lone surrogate, a value JSON has no form for) has no
+        # digest, so nothing it could be compared with proves the run.
+        digest = None
+    if digest is None:
+        errors.append("launch permit not encodable")
+    elif digest != row.get("launch_permit_sha256"):
         errors.append("launch permit digest mismatch")
     # The row's engine is the one family the permit line may name; a missing value never matches.
     family = (row.get("engine"),) if _name(row.get("engine")) else ()
