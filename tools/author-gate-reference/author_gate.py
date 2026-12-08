@@ -47,6 +47,8 @@ ACKNOWLEDGES = ("dual_author_blocks_model_review", "second_family_becomes_author
 POLICY_FIELDS = ("version", "families", "high_risk_pair", "writer_lock_scope", "model_families",
                  "harness_families", "default_harness", "ack_required", "reviewers", "probe")
 PROBE_POLICY_FIELDS = ("task_markers", "instruction_files", "input_sha256")
+# What a sequence's {"void": ...} shorthand must name, and the documented fields a step may state over the defaults.
+VOID_SHORTHAND, VOID_OVERRIDES = ("permit_id", "work_id"), ("run_id", "reason", "entry", "voided_at")
 REQUEST_DEFAULTS = {"risk": None, "model": None, "harness": None, "agent": None, "today": None, "ack": None,
                     "probe": False, "purpose": None, "task": "", "business_input": False, "cwd": None,
                     "home": None, "exception_id": None, "input_sha256": None, "now": None, "run_id": None,
@@ -78,6 +80,12 @@ def _strings(value, allow_empty=False):
             and all(isinstance(item, str) and item for item in value))
 
 
+def _known_families(value):
+    """Whether VALUE is a family list as the managed policy holds one: usable names, distinct, never human."""
+    return (isinstance(value, (list, tuple)) and bool(value) and all(_name(f) for f in value)
+            and HUMAN not in value and len(value) == len(set(value)))
+
+
 # ---- managed policy -------------------------------------------------------------------------------------------
 def _policy(policy):
     """The managed policy, or AUTHOR-POLICY: every field present, nothing extra, every name known."""
@@ -88,8 +96,7 @@ def _policy(policy):
         probe = policy["probe"]
         valid = (
             policy["version"] == POLICY
-            and _strings(families) and all(_name(f) for f in families) and HUMAN not in families
-            and len(families) == len(set(families))
+            and isinstance(families, list) and _known_families(families)
             and isinstance(pair, list) and len(pair) == 2 and len(set(pair)) == 2 and set(pair) <= set(families)
             and policy["writer_lock_scope"] in ("all", "high")
             and all(isinstance(policy[key], dict) and all(isinstance(k, str) and k for k in policy[key])
@@ -244,9 +251,9 @@ def _relations(registries):
 
 
 def _valid_permit(record, families=None):
-    """A well-formed permit line (a dict) of one of FAMILIES, or of any usable family name when FAMILIES is None (the
-    delivery check reads no policy); the launch and the delivery check read it alike. A line issued before run ids
-    were required is well formed too, so the launch keeps counting it as an author."""
+    """A well-formed permit line (a dict) of one of FAMILIES, or of any usable family name when FAMILIES is None (a
+    delivery check whose caller knows no family set); the launch and the delivery check read it alike. A line issued
+    before run ids were required is well formed too, so the launch keeps counting it as an author."""
     # FAMILIES is a tuple: membership never hashes an untrusted value.
     keys = set(record)
     return (record.get("type") == "permit"
@@ -270,13 +277,20 @@ def _valid_record(record, families):
     return isinstance(record, dict) and (_valid_permit(record, families) or _valid_void(record))
 
 
+def _releases(void, permit):
+    """Whether a complete VOID listed after PERMIT (same id) releases it: only the permit's own task and its own run.
+    A permit naming no usable run id (one issued before run ids were required) is never released: no run is guessed."""
+    return (void["work_id"] == permit["work_id"] and _name(permit.get("run_id"))
+            and void["run_id"] == permit["run_id"])
+
+
 def active_permits(records):
-    """Permits not voided; a void counts only for a permit recorded before it."""
+    """Permits not voided; a void counts only for a permit recorded before it, and only when it releases it."""
     permits, voided = {}, set()
     for record in records:
         if record["type"] == "permit":
             permits.setdefault(record["permit_id"], record)
-        elif record["permit_id"] in permits:
+        elif record["permit_id"] in permits and _releases(record, permits[record["permit_id"]]):
             voided.add(record["permit_id"])
     return [permit for key, permit in permits.items() if key not in voided]
 
@@ -332,6 +346,8 @@ def _view(request, snapshot, policy, warnings):
             warnings.append("permit-record-outside-set-skipped")
     # One permit id names one permit, and a void the permit of its own task recorded before it. A collision that
     # touches the linked set is a corrupt ledger, refused before any author is counted; one outside it is skipped.
+    # A void of the permit's own task that names another run (or a permit naming no run) is no collision: it
+    # releases nothing, so the permit still counts (active_permits).
     first = {}
     for record in records:
         earlier = first.get(record["permit_id"])
@@ -640,14 +656,16 @@ def refusal_record(request, result, at, entry):
             "exception_id": exception_id if isinstance(exception_id, str) else None}
 
 
-def _unissuable(request, snapshot, permit_id):
+def _unissuable(request, snapshot, permit_id, at):
     """(code, reason) when an admitted launch still cannot have this permit line, else None: the line names the
-    actual run by a usable id (the outer run, for an isolated entry), and its proposed id is one no ledger line
-    holds yet, damaged lines and voids included, so appending it cannot collide."""
+    actual run by a usable id (the outer run, for an isolated entry), its proposed id is one no ledger line holds
+    yet, damaged lines and voids included, so appending it cannot collide, and its issuance time carries a zone."""
     if not _name(request.get("run_id")):
         return DENIED, "run-id"
     if not _name(permit_id) or any(r.get("permit_id") == permit_id for r in snapshot.get("permits", [])):
         return "AUTHOR-PERMIT-WRITE", "permit-id"
+    if _instant(at) is None:
+        return "AUTHOR-PERMIT-WRITE", "issued-at"
     return None
 
 
@@ -655,10 +673,11 @@ def issue_permit(request, snapshot, policy, permit_id, at=DEFAULT_AT, entry="hos
     """The authoritative check as one pure step: {result, permit, permit_sha256, refusal, audit_written}.
 
     The permit-stage decision comes first; only then is the line itself checked (_unissuable), so no earlier
-    code changes. A real wrapper does this under its global launch lock, appends the permit as one line and syncs
-    it to disk before any model process starts. Here nothing is written; the caller decides what to keep."""
+    code changes. AT is the issuance time, ISO 8601 with its zone. A real wrapper does this under its global launch
+    lock, appends the permit as one line and syncs it to disk before any model process starts. Here nothing is
+    written; the caller decides what to keep."""
     result = evaluate(request, snapshot, policy, stage="permit")
-    unissuable = _unissuable(request, snapshot, permit_id) if result["allowed"] else None
+    unissuable = _unissuable(request, snapshot, permit_id, at) if result["allowed"] else None
     if unissuable:
         # Refused at the last step: the facts stand, no approval is consumed and no lock is taken.
         code, reason = unissuable
@@ -681,24 +700,29 @@ def issue_permit(request, snapshot, policy, permit_id, at=DEFAULT_AT, entry="hos
 
 def _issued_v2(permit):
     """Whether a permit line is one issue_permit writes under the current policy: every field of section 8, nothing
-    else, and policy author-launch/v2. The launch still counts older lines; only a v2 delivery needs this."""
-    return set(permit) == set(PERMIT_FIELDS) and permit["policy"] == POLICY
+    else, policy author-launch/v2 and an issuance time with its zone. The launch still counts older lines, whatever
+    their issued_at; only a v2 delivery needs this."""
+    return (set(permit) == set(PERMIT_FIELDS) and permit["policy"] == POLICY
+            and _instant(permit["issued_at"]) is not None)
 
 
-def permit_evidence(row, rows, records, require=False, outer_run_id=None):
+def permit_evidence(row, rows, records, require=False, outer_run_id=None, families=None):
     """(status, errors) of one run record's launch permit, for a delivery check.
 
-    A v2 row names exactly one permit, by id and digest: a complete permit line of the current policy, of the
-    row's own task, family and role, and of the row's own run (or of OUTER_RUN_ID, the outer run an isolated entry
-    signed for, once the caller has verified it). The row's run id must be usable: two missing ids never match. No
-    other row may name the permit. Every line with its id is first read as at launch. A damaged one is attributed
-    to its task before anything is counted: skipped when its task is readable and another one, as the launch skips
-    one outside its set; failed when of the row's or the permit's task, or of no readable task. No registry is read
-    here, so any other task counts: damage on a linked one is the next launch's to refuse. Well-formed permit lines
-    with the id are then unique across the whole ledger, whatever their task. Only a complete never_started void of
-    the same task, after the permit, voids it (and a voided permit cannot stand behind a recorded run); such a void
-    of another task is an id collision. The actual families are the permit's one family. Older rows are legacy:
-    reported, and failed only with REQUIRE."""
+    A v2 row names exactly one permit, by id and digest: a complete permit line of the current policy with a zoned
+    issuance time, of the row's own task, family and role, and of the row's own run (or of OUTER_RUN_ID, the outer
+    run an isolated entry signed for, once the caller has verified it). The row's run id must be usable: two missing
+    ids never match. No other row may name the permit. Every line with its id is first read as at launch: a permit
+    line of one of FAMILIES (the managed policy's families, when the caller has them; a line of another family is
+    damaged, as at launch) or, without FAMILIES, of any usable family name, so uniqueness stays conservative. A
+    damaged one is attributed to its task before anything is counted: skipped when its task is readable and another
+    one, as the launch skips one outside its set; failed when of the row's or the permit's task, or of no readable
+    task. No registry is read here, so any other task counts: damage on a linked one is the next launch's to refuse.
+    Well-formed permit lines with the id are then unique across the whole ledger, whatever their task. A complete
+    void after the permit releases it only as at launch, on its task and its run (and a released permit cannot stand
+    behind a recorded run); such a void of another task is an id collision, and one of its task naming another run
+    releases nothing but leaves the permit's run in doubt, so it fails as well. The actual families are the permit's
+    one family. Older rows are legacy: reported, and failed only with REQUIRE."""
     if not isinstance(row, dict) or not isinstance(rows, list):
         return "invalid", ["run record unreadable"]
     if row.get("author_launch_policy") != POLICY:
@@ -708,11 +732,16 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None):
         return "missing", ["launch permit missing"]
     if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
         return "invalid", ["launch permit ledger unreadable"]
+    if families is not None and not _known_families(families):
+        return "invalid", ["known families unreadable"]
+    known = None if families is None else tuple(families)
     naming = [(i, r) for i, r in enumerate(records) if r.get("permit_id") == permit_id]
-    issued = [i for i, r in naming if _valid_permit(r)]
-    tasks = [records[i]["work_id"] for i in issued] + ([row["work_id"]] if _name(row.get("work_id")) else [])
-    damaged = any(not _valid_permit(r) and not _valid_void(r) and (not _name(r.get("work_id")) or r["work_id"] in tasks)
-                  for _, r in naming)
+    issued = [i for i, r in naming if _valid_permit(r, known)]
+    # Task membership is a set of usable ids; a line's task is looked up only once it reads as one, so no untrusted
+    # value is ever hashed.
+    tasks = {records[i]["work_id"] for i in issued} | ({row["work_id"]} if _name(row.get("work_id")) else set())
+    damaged = any(not _valid_permit(r, known) and not _valid_void(r)
+                  and (not _name(r.get("work_id")) or r["work_id"] in tasks) for _, r in naming)
     if len(issued) != 1:
         if not issued and not damaged:
             return "missing", ["launch permit missing"]
@@ -739,11 +768,13 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None):
         errors.append("launch permit run mismatch")
     if damaged:
         errors.append("launch permit named by a damaged ledger line")
-    later = [r["work_id"] for i, r in naming if i > index and _valid_void(r)]
-    if any(work_id != permit["work_id"] for work_id in later):
+    later = [r for i, r in naming if i > index and _valid_void(r)]
+    if any(void["work_id"] != permit["work_id"] for void in later):
         errors.append("launch permit not unique")
-    if permit["work_id"] in later:
+    if any(_releases(void, permit) for void in later):
         errors.append("launch permit voided but the run is recorded")
+    if any(void["work_id"] == permit["work_id"] and not _releases(void, permit) for void in later):
+        errors.append("launch permit void names another run")
     if row.get("actual_engine_families") != [permit["family"]]:
         errors.append("actual engine families differ from the launch permit")
     return ("invalid" if errors else "verified"), errors
@@ -774,15 +805,19 @@ def _default_permit_id(label):
 
 
 def _void_line(shorthand, ledger):
-    """The complete void a sequence step's {"void": {permit_id, work_id}} stands for: the run id of the first permit
-    line with that id in LEDGER, entry host and the fixed time. Fields the step states win, damaged ones included."""
-    if not isinstance(shorthand, dict):
+    """The complete void a sequence step's {"void": {permit_id, work_id}} stands for: the run id of the first
+    well-formed permit line (of any usable family) with that id in LEDGER, entry host and the fixed time. A run id is
+    never made up: with no such line, or one naming no usable run, it is null and the void a damaged line. The step
+    may state run_id, reason, entry and voided_at instead, damaged values included; any other field makes the step
+    invalid."""
+    if (not isinstance(shorthand, dict) or not set(VOID_SHORTHAND) <= set(shorthand)
+            or set(shorthand) - set(VOID_SHORTHAND) - set(VOID_OVERRIDES)):
         raise ValueError("void step")
-    permit_id = shorthand.get("permit_id")
-    runs = [line.get("run_id") for line in ledger if isinstance(line, dict) and line.get("type") == "permit"
-            and _name(permit_id) and line.get("permit_id") == permit_id]
-    return {"type": "void", "permit_id": permit_id, "run_id": runs[0] if runs else None,
-            "work_id": shorthand.get("work_id"), "reason": "never_started", "entry": "host", "voided_at": DEFAULT_AT,
+    permit_id = shorthand["permit_id"]
+    runs = [line.get("run_id") for line in ledger if isinstance(line, dict) and _name(permit_id)
+            and line.get("permit_id") == permit_id and _valid_permit(line)]
+    return {"type": "void", "permit_id": permit_id, "run_id": runs[0] if runs and _name(runs[0]) else None,
+            "work_id": shorthand["work_id"], "reason": "never_started", "entry": "host", "voided_at": DEFAULT_AT,
             **shorthand}
 
 
