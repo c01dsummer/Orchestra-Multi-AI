@@ -259,13 +259,261 @@
     },
     {
       "id": "dual-existing-with-registered-lock",
-      "covers": ["dual-existing"],
-      "note": "核实登记原写家之后，已双作者仍单独拒绝，只能用受管例外。",
+      "covers": ["dual-existing", "writer-resume"],
+      "note": "已双作者，受管登记的写方锁核实原写家为 engine-alpha：原写家续写放行，不需要例外；运行记录的先后顺序不参与认定。",
       "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}}, "runs": [
         {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
         {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
       "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
-      "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DUAL-EXISTING"], "missing_approval": "second_family_exception"}
+      "expect": {"allowed": true, "codes": [], "missing_approval": null, "exception_id": null, "risk": "high",
+                 "linked_ids": ["W-A"], "authors_before": ["engine-alpha", "engine-beta"],
+                 "lock_before": {"state": "locked", "family": "engine-alpha"}, "affects_lock": true}
+    },
+    {
+      "id": "resume-registered-beta-symmetric",
+      "covers": ["dual-existing", "writer-resume"],
+      "note": "续写只看受管登记的原写家，不偏向哪一家：登记为 engine-beta 时由 engine-beta 续写。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-beta"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "failed"}]},
+      "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "model": "beta-code", "ack": "W-A:engine-beta:code"},
+      "expect": {"allowed": true, "codes": [], "risk": "high", "authors_before": ["engine-alpha", "engine-beta"],
+                 "lock_before": {"state": "locked", "family": "engine-beta"}}
+    },
+    {
+      "id": "resume-scope-high",
+      "covers": ["dual-existing", "writer-resume", "writer-lock"],
+      "note": "writer_lock_scope=high 时高风险照样按锁判定，原写家同样可以续写。",
+      "policy": {"writer_lock_scope": "high"},
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": true, "codes": [], "risk": "high", "lock_before": {"state": "locked", "family": "engine-alpha"}}
+    },
+    {
+      "id": "resume-scope-high-other-family",
+      "covers": ["dual-existing", "writer-resume", "writer-lock"],
+      "note": "writer_lock_scope=high 时另一家照样被锁和已双作者规则拒绝。",
+      "policy": {"writer_lock_scope": "high"},
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"], "missing_approval": "lock_exception"}
+    },
+    {
+      "id": "resume-registered-on-linked-task",
+      "covers": ["dual-existing", "writer-resume", "linked-set"],
+      "note": "写方锁登记在关联任务上，同样对整个关联集生效：原写家在子任务上续写放行。",
+      "snapshot": {"registry": {"high_risk": ["W-A-CHILD"], "parents": {"W-A-CHILD": ["W-A"]}, "writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"},
+        {"work_id": "W-A-CHILD", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A-CHILD", "ack": "W-A-CHILD:engine-alpha:code"},
+      "expect": {"allowed": true, "codes": [], "risk": "high", "linked_ids": ["W-A", "W-A-CHILD"],
+                 "authors_before": ["engine-alpha", "engine-beta"], "lock_before": {"state": "locked", "family": "engine-alpha"}}
+    },
+    {
+      "id": "resume-linked-task-other-family",
+      "covers": ["dual-existing", "writer-resume", "linked-set"],
+      "note": "同一关联集里另一家换到父任务上也不能接手。",
+      "snapshot": {"registry": {"high_risk": ["W-A-CHILD"], "parents": {"W-A-CHILD": ["W-A"]}, "writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"},
+        {"work_id": "W-A-CHILD", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"], "missing_approval": "lock_exception",
+                 "linked_ids": ["W-A", "W-A-CHILD"]}
+    },
+    {
+      "id": "resume-consistent-linked-registrations",
+      "covers": ["dual-existing", "writer-resume", "linked-set"],
+      "note": "关联任务各自登记、但指向同一家：不算冲突，原写家续写放行。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "parents": {"W-A-CHILD": ["W-A"]},
+                                "writer_locks": {"W-A": "engine-alpha", "W-A-CHILD": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A-CHILD", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": true, "codes": [], "linked_ids": ["W-A", "W-A-CHILD"], "lock_before": {"state": "locked", "family": "engine-alpha"}}
+    },
+    {
+      "id": "resume-other-family-refused",
+      "covers": ["dual-existing", "writer-resume"],
+      "note": "登记的原写家是 engine-alpha：engine-beta 不能借续写规则接手，带知情声明也一样。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"], "missing_approval": "lock_exception",
+                 "lock_before": {"state": "locked", "family": "engine-alpha"}}
+    },
+    {
+      "id": "resume-third-family-refused",
+      "covers": ["dual-existing", "writer-resume"],
+      "note": "登记了原写家之后，成对家族之外的第三家同样不能写。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-gamma", "role": "code", "work_id": "W-A", "model": "gamma-code", "ack": "W-A:engine-gamma:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"]}
+    },
+    {
+      "id": "resume-registered-family-never-wrote",
+      "covers": ["dual-existing", "writer-resume"],
+      "note": "登记的家族从未写过，认不出原写家：不放行续写。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-gamma"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-gamma", "role": "code", "work_id": "W-A", "model": "gamma-code", "ack": "W-A:engine-gamma:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DUAL-EXISTING"], "missing_approval": "second_family_exception",
+                 "lock_before": {"state": "locked", "family": "engine-gamma"}}
+    },
+    {
+      "id": "resume-unregistered-ledger-order-not-identity",
+      "covers": ["dual-existing", "writer-resume", "fail-closed"],
+      "note": "没有受管登记时，运行记录里谁先写不能认定原写家：锁为 unknown，拒绝。",
+      "snapshot": {"registry": {"high_risk": ["W-A"]}, "runs": [
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-UNKNOWN", "AUTHOR-LAUNCH-DUAL-EXISTING"], "missing_approval": "writer_lock_registration",
+                 "lock_before": {"state": "unknown", "family": null}}
+    },
+    {
+      "id": "resume-run-row-claim-ignored",
+      "covers": ["dual-existing", "writer-resume", "fail-closed"],
+      "note": "运行记录里自称原写家的额外字段一律忽略，不等于受管登记。",
+      "snapshot": {"registry": {"high_risk": ["W-A"]}, "runs": [
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok", "writer_lock": "engine-alpha", "original_writer": true},
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-UNKNOWN", "AUTHOR-LAUNCH-DUAL-EXISTING"]}
+    },
+    {
+      "id": "resume-request-claim-refused",
+      "covers": ["dual-existing", "writer-resume", "fail-closed"],
+      "note": "请求里自报原写家不是登记，按未知字段拒绝。",
+      "snapshot": {"registry": {"high_risk": ["W-A"]}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code", "original_writer": "engine-alpha"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "request"}
+    },
+    {
+      "id": "resume-untrusted-registration-refused",
+      "covers": ["dual-existing", "writer-resume", "fail-closed"],
+      "note": "原写家只写在日志目录（不受信）登记里：拒绝，不放行续写。",
+      "snapshot": {"registry": {"high_risk": ["W-A"]}, "log_registry": {"writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-SOURCE-REGISTRY-ENTRY"], "missing_approval": null}
+    },
+    {
+      "id": "resume-untrusted-registration-agreeing-refused",
+      "covers": ["dual-existing", "writer-resume", "fail-closed"],
+      "note": "不受信登记即使与受管登记一致也一律拒绝。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}},
+                   "log_registry": {"writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-SOURCE-REGISTRY-ENTRY"]}
+    },
+    {
+      "id": "resume-registry-unreadable",
+      "covers": ["dual-existing", "writer-resume", "fail-closed"],
+      "note": "受管登记读不了：无法证明原写家，拒绝。",
+      "snapshot": {"unavailable": ["registry"], "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "risk": "high", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-SOURCE-REGISTRY-READ"], "missing_approval": null}
+    },
+    {
+      "id": "resume-registration-invalid-family",
+      "covers": ["dual-existing", "writer-resume", "fail-closed"],
+      "note": "写方锁登记写着未知家族：登记无效，拒绝。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-delta"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-SOURCE-REGISTRY-ENTRY"]}
+    },
+    {
+      "id": "resume-conflicting-registrations-alpha",
+      "covers": ["dual-existing", "writer-resume", "linked-set"],
+      "note": "关联任务的登记分别指向两家：conflict，任何一家都不能续写。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "parents": {"W-A-CHILD": ["W-A"]},
+                                "writer_locks": {"W-A": "engine-alpha", "W-A-CHILD": "engine-beta"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"},
+        {"work_id": "W-A-CHILD", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-CONFLICT", "AUTHOR-LAUNCH-DUAL-EXISTING"],
+                 "missing_approval": "writer_lock_reconciliation", "lock_before": {"state": "conflict", "family": null}}
+    },
+    {
+      "id": "resume-conflicting-registrations-beta",
+      "covers": ["dual-existing", "writer-resume", "linked-set"],
+      "note": "同上，换另一家在子任务上启动也拒绝。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "parents": {"W-A-CHILD": ["W-A"]},
+                                "writer_locks": {"W-A": "engine-alpha", "W-A-CHILD": "engine-beta"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"},
+        {"work_id": "W-A-CHILD", "engine": "engine-beta", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A-CHILD", "ack": "W-A-CHILD:engine-beta:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-CONFLICT", "AUTHOR-LAUNCH-DUAL-EXISTING"],
+                 "missing_approval": "writer_lock_reconciliation"}
+    },
+    {
+      "id": "resume-registration-outside-linked-set",
+      "covers": ["dual-existing", "writer-resume", "linked-set"],
+      "note": "写方锁登记在不相关的任务上，不能认定本关联集的原写家。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-C": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-UNKNOWN", "AUTHOR-LAUNCH-DUAL-EXISTING"],
+                 "linked_ids": ["W-A"], "lock_before": {"state": "unknown", "family": null}}
+    },
+    {
+      "id": "resume-model-of-other-family",
+      "covers": ["dual-existing", "writer-resume", "family"],
+      "note": "原写家的启动解析到另一家的模型：家族预检照样拒绝，不可解除。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "model": "beta-code", "ack": "W-A:engine-alpha:code"},
+      "expect": {"allowed": false, "code": "AUTHOR-FAMILY-PREFLIGHT"}
+    },
+    {
+      "id": "resume-registered-writer-review-refused",
+      "covers": ["dual-existing", "writer-resume", "review"],
+      "note": "登记原写家不恢复其复审资格。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-alpha", "role": "review", "work_id": "W-A", "risk": "high"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "review-author", "affects_lock": false}
+    },
+    {
+      "id": "resume-other-author-review-refused",
+      "covers": ["dual-existing", "writer-resume", "review"],
+      "note": "另一家作者同样不恢复复审资格。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-beta", "role": "review", "work_id": "W-A", "risk": "high"},
+      "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "review-author"}
+    },
+    {
+      "id": "resume-normal-risk-unchanged",
+      "covers": ["writer-resume", "writer-lock", "risk"],
+      "note": "普通风险不受续写规则影响：scope=high 时两家都不按锁拒绝。",
+      "policy": {"writer_lock_scope": "high"},
+      "snapshot": {"registry": {"writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}]},
+      "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code"},
+      "expect": {"allowed": true, "codes": [], "risk": "normal", "lock_before": {"state": "locked", "family": "engine-alpha"}}
     },
     {
       "id": "dual-existing-review-alpha",
@@ -808,6 +1056,90 @@
          "expect": {"allowed": true, "codes": [], "authors_before": ["engine-beta"]}},
         {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
          "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH"]}}
+      ]
+    },
+    {
+      "id": "resume-original-writer-only",
+      "covers": ["writer-resume", "dual-existing", "review", "permit", "serialization"],
+      "note": "已双作者、受管登记原写家 engine-alpha：只有原写家能续写并签许可；续写不改变作者集和锁，两家都不恢复复审。",
+      "snapshot": {"registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}}, "runs": [
+        {"work_id": "W-A", "engine": "engine-beta", "role": "code", "actual_engine_families": ["engine-beta"], "result": "ok"},
+        {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "actual_engine_families": ["engine-alpha"], "result": "timeout"}]},
+      "steps": [
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+         "expect": {"allowed": true, "codes": [], "authors_before": ["engine-alpha", "engine-beta"],
+                    "lock_before": {"state": "locked", "family": "engine-alpha"}}},
+        {"stage": "early", "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"], "missing_approval": "lock_exception"}},
+        {"stage": "permit", "permit_id": "p-resume", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code",
+                                                                  "run_id": "run-resume", "model": "alpha-code"},
+         "expect": {"allowed": true, "codes": [], "affects_lock": true,
+                    "permit": {"permit_id": "p-resume", "run_id": "run-resume", "work_id": "W-A", "family": "engine-alpha", "role": "code", "risk": "high",
+                               "authors_before": ["engine-alpha", "engine-beta"], "lock_before": {"state": "locked", "family": "engine-alpha"},
+                               "exception_id": null, "policy": "author-launch/v2", "model": "alpha-code",
+                               "linked_ids_sha256": "6f12c60c4403b9cf2c403f029ecf1c59d368855a046c8e2ba2ac3fb9b94a116e"}}},
+        {"run": {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "run_id": "run-resume", "actual_engine_families": ["engine-alpha"], "result": "ok"}},
+        {"stage": "permit", "permit_id": "p-takeover", "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code",
+                                                                    "run_id": "run-takeover", "model": "beta-code"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"], "permit": null}},
+        {"stage": "early", "request": {"engine": "engine-gamma", "role": "code", "work_id": "W-A", "model": "gamma-code", "ack": "W-A:engine-gamma:code"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"]}},
+        {"stage": "permit", "permit_id": "p-review-alpha", "request": {"engine": "engine-alpha", "role": "review", "work_id": "W-A", "risk": "high"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "review-author", "permit": null}},
+        {"stage": "permit", "permit_id": "p-review-beta", "request": {"engine": "engine-beta", "role": "review", "work_id": "W-A", "risk": "high"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "review-author", "permit": null}},
+        {"stage": "permit", "permit_id": "p-review-gamma", "request": {"engine": "engine-gamma", "role": "review", "work_id": "W-A", "risk": "high"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "review-high-risk-family", "permit": null}},
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+         "expect": {"allowed": true, "codes": [], "authors_before": ["engine-alpha", "engine-beta"],
+                    "lock_before": {"state": "locked", "family": "engine-alpha"}}}
+      ]
+    },
+    {
+      "id": "resume-other-family-only-by-exception",
+      "covers": ["writer-resume", "exception", "dual-existing", "review"],
+      "note": "登记原写家后，另一家仍只能用逐次批准、带 lock_exception 的受管例外写一次；例外用后原写家照常续写，复审仍不恢复。",
+      "snapshot": {
+        "registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}},
+        "runs": [
+          {"work_id": "W-A", "engine": "engine-beta", "role": "code", "result": "ok"},
+          {"work_id": "W-A", "engine": "engine-alpha", "role": "code", "result": "ok"}],
+        "exceptions": {
+          "version": 1,
+          "approvals": [
+            {"approval_id": "EXC-W-A-BETA", "work_id": "W-A",
+             "linked_ids_sha256": "6f12c60c4403b9cf2c403f029ecf1c59d368855a046c8e2ba2ac3fb9b94a116e",
+             "existing_families": ["engine-alpha", "engine-beta"], "lock_family": "engine-alpha", "new_family": "engine-beta",
+             "role": "code", "purpose": "work", "input_sha256": "25e3d1673af1cdf8c4899061ac446b6e31168730cb7c66da8d2a93b20148894b",
+             "not_before": "2026-01-01T00:00:00+00:00", "expires_at": "2026-01-03T00:00:00+00:00", "max_uses": 1,
+             "approval_source": "fictitious approval record 7",
+             "approval_digest": "2acb8e3f20055baeaa372e34788246ad2aee4831aeabc1d047eb10ec0d5723db",
+             "verified_by": "fictitious maintainer",
+             "acknowledges": ["second_family_becomes_author", "dual_author_blocks_model_review"], "lock_exception": true}
+          ],
+          "revoked": []
+        }
+      },
+      "steps": [
+        {"stage": "early", "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"], "missing_approval": "lock_exception"}},
+        {"stage": "early", "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code",
+                                       "exception_id": "EXC-W-A-BETA", "now": "2026-01-02T00:00:00+00:00"},
+         "expect": {"allowed": true, "codes": [], "exception_id": "EXC-W-A-BETA"}},
+        {"stage": "permit", "permit_id": "p-beta-exception", "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code",
+                                       "exception_id": "EXC-W-A-BETA", "now": "2026-01-02T00:00:00+00:00",
+                                       "input_sha256": "25e3d1673af1cdf8c4899061ac446b6e31168730cb7c66da8d2a93b20148894b"},
+         "expect": {"allowed": true, "codes": [], "exception_id": "EXC-W-A-BETA",
+                    "permit": {"exception_id": "EXC-W-A-BETA", "family": "engine-beta", "authors_before": ["engine-alpha", "engine-beta"],
+                               "lock_before": {"state": "locked", "family": "engine-alpha"}}}},
+        {"stage": "permit", "permit_id": "p-beta-reuse", "request": {"engine": "engine-beta", "role": "code", "work_id": "W-A", "ack": "W-A:engine-beta:code",
+                                       "exception_id": "EXC-W-A-BETA", "now": "2026-01-02T00:00:00+00:00",
+                                       "input_sha256": "25e3d1673af1cdf8c4899061ac446b6e31168730cb7c66da8d2a93b20148894b"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-EXCEPTION-CONSUMED", "AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"], "permit": null}},
+        {"stage": "early", "request": {"engine": "engine-alpha", "role": "code", "work_id": "W-A", "ack": "W-A:engine-alpha:code"},
+         "expect": {"allowed": true, "codes": [], "lock_before": {"state": "locked", "family": "engine-alpha"}}},
+        {"stage": "early", "request": {"engine": "engine-beta", "role": "review", "work_id": "W-A", "risk": "high"},
+         "expect": {"allowed": false, "codes": ["AUTHOR-LAUNCH-DENIED"], "reason": "review-author"}}
       ]
     },
     {

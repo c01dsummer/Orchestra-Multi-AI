@@ -41,6 +41,17 @@ def beta_wrote(high=True):
     return {"registry": registry, "runs": [{"work_id": "W-A", "engine": "engine-beta", "role": "code"}]}
 
 
+def both_wrote(high=True, **registry):
+    """W-A already written by both pair families; keyword fields go into the managed registry."""
+    registry = {"high_risk": ["W-A"], **registry} if high else registry
+    return {"registry": registry, "runs": [{"work_id": "W-A", "engine": "engine-beta", "role": "code"},
+                                           {"work_id": "W-A", "engine": "engine-alpha", "role": "code"}]}
+
+
+def writer(engine, work_id="W-A", **fields):
+    return request(engine=engine, work_id=work_id, ack=f"{work_id}:{engine}:code", **fields)
+
+
 class VectorTests(unittest.TestCase):
     def test_every_vector_matches_the_reference(self):
         outcomes = gate.run_document(vectors())
@@ -54,7 +65,7 @@ class VectorTests(unittest.TestCase):
         covers = {tag for item in document["vectors"] + document["sequences"] for tag in item["covers"]}
         self.assertLessEqual({"writer-lock", "second-family", "dual-existing", "review", "serialization",
                               "probe-identity", "probe-isolation", "probe-purpose", "fail-closed", "exception",
-                              "permit", "family", "linked-set", "risk", "ack"}, covers)
+                              "permit", "family", "linked-set", "risk", "ack", "writer-resume"}, covers)
 
     def test_contract_and_vectors_name_the_same_codes(self):
         documented = set(CODE.findall(CONTRACT.read_text(encoding="utf-8")))
@@ -169,6 +180,134 @@ class DecisionTests(unittest.TestCase):
     def test_unknown_stage_is_a_caller_error(self):
         with self.assertRaises(ValueError):
             gate.evaluate(request(), {}, policy(), stage="late")
+
+
+class WriterResumeTests(unittest.TestCase):
+    PAIR = ["engine-alpha", "engine-beta"]
+    OTHER = {"engine-alpha": "engine-beta", "engine-beta": "engine-alpha"}
+
+    def assertRefusedEverywhere(self, req, snapshot, codes, pol=None):
+        pol = policy() if pol is None else pol
+        for stage in ("early", "permit"):
+            with self.subTest(stage=stage):
+                result = gate.evaluate(req, snapshot, pol, stage)
+                self.assertEqual((result["allowed"], result["codes"]), (False, codes))
+        out = gate.issue_permit(req, snapshot, pol, "p-refused")
+        self.assertIsNone(out["permit"])
+        self.assertEqual(out["refusal"]["codes"], codes)
+
+    def test_registered_original_writer_resumes(self):
+        for family in self.PAIR:
+            for scope in ("all", "high"):
+                with self.subTest(family=family, scope=scope):
+                    snapshot, pol = both_wrote(writer_locks={"W-A": family}), policy(writer_lock_scope=scope)
+                    for stage in ("early", "permit"):
+                        result = gate.evaluate(writer(family), snapshot, pol, stage)
+                        self.assertEqual((result["allowed"], result["codes"], result["missing_approval"]), (True, [], None))
+                        self.assertEqual((result["risk"], result["authors_before"], result["lock_before"]),
+                                         ("high", self.PAIR, {"state": "locked", "family": family}))
+                    out = gate.issue_permit(writer(family, run_id="run-r"), snapshot, pol, "p-r")
+                    self.assertIsNone(out["refusal"])
+                    permit = out["permit"]
+                    self.assertEqual((permit["family"], permit["risk"], permit["authors_before"], permit["lock_before"],
+                                      permit["exception_id"]),
+                                     (family, "high", self.PAIR, {"state": "locked", "family": family}, None))
+
+    def test_neither_the_other_nor_a_third_family_takes_over(self):
+        for family, other in self.OTHER.items():
+            for scope in ("all", "high"):
+                with self.subTest(family=family, scope=scope):
+                    snapshot, pol = both_wrote(writer_locks={"W-A": family}), policy(writer_lock_scope=scope)
+                    self.assertRefusedEverywhere(writer(other), snapshot,
+                                                 ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"], pol)
+                    self.assertEqual(gate.evaluate(writer(other), snapshot, pol)["missing_approval"], "lock_exception")
+                    self.assertRefusedEverywhere(writer("engine-gamma", model="gamma-code"), snapshot,
+                                                 ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"], pol)
+
+    def test_registration_on_a_linked_task_covers_the_whole_set(self):
+        snapshot = {"registry": {"high_risk": ["W-A-CHILD"], "parents": {"W-A-CHILD": ["W-A"]},
+                                 "writer_locks": {"W-A": "engine-alpha"}},
+                    "runs": [{"work_id": "W-A", "engine": "engine-alpha", "role": "code"},
+                             {"work_id": "W-A-CHILD", "engine": "engine-beta", "role": "code"}]}
+        for work_id in ("W-A", "W-A-CHILD"):
+            with self.subTest(work_id=work_id):
+                self.assertRefusedEverywhere(writer("engine-beta", work_id), snapshot,
+                                             ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"])
+                result = gate.evaluate(writer("engine-alpha", work_id), snapshot, policy(), "permit")
+                self.assertEqual((result["allowed"], result["linked_ids"]), (True, ["W-A", "W-A-CHILD"]))
+
+    def test_no_trusted_unambiguous_registration_means_no_resumption(self):
+        dual = ["AUTHOR-LAUNCH-DUAL-EXISTING"]
+        claimed = both_wrote()
+        claimed["runs"][1] = {**claimed["runs"][1], "writer_lock": "engine-alpha", "original_writer": True}
+        linked = {"parents": {"W-A-CHILD": ["W-A"]}}
+        cases = [
+            ("absent", both_wrote(), writer("engine-alpha"), ["AUTHOR-LOCK-UNKNOWN"] + dual),
+            ("run-row claim", claimed, writer("engine-alpha"), ["AUTHOR-LOCK-UNKNOWN"] + dual),
+            ("request claim", both_wrote(), writer("engine-alpha", original_writer="engine-alpha"),
+             ["AUTHOR-LAUNCH-DENIED"]),
+            ("unlinked task", both_wrote(writer_locks={"W-C": "engine-alpha"}), writer("engine-alpha"),
+             ["AUTHOR-LOCK-UNKNOWN"] + dual),
+            ("untrusted", {**both_wrote(), "log_registry": {"writer_locks": {"W-A": "engine-alpha"}}},
+             writer("engine-alpha"), ["AUTHOR-SOURCE-REGISTRY-ENTRY"]),
+            ("untrusted agreeing", {**both_wrote(writer_locks={"W-A": "engine-alpha"}),
+                                    "log_registry": {"writer_locks": {"W-A": "engine-alpha"}}},
+             writer("engine-alpha"), ["AUTHOR-SOURCE-REGISTRY-ENTRY"]),
+            ("unreadable", {**both_wrote(writer_locks={"W-A": "engine-alpha"}), "unavailable": ["registry"]},
+             writer("engine-alpha", risk="high"), ["AUTHOR-SOURCE-REGISTRY-READ"]),
+            ("unknown family", both_wrote(writer_locks={"W-A": "engine-delta"}), writer("engine-alpha"),
+             ["AUTHOR-SOURCE-REGISTRY-ENTRY"]),
+            ("conflict alpha", both_wrote(**linked, writer_locks={"W-A": "engine-alpha", "W-A-CHILD": "engine-beta"}),
+             writer("engine-alpha"), ["AUTHOR-LOCK-CONFLICT"] + dual),
+            ("conflict beta", both_wrote(**linked, writer_locks={"W-A": "engine-alpha", "W-A-CHILD": "engine-beta"}),
+             writer("engine-beta", "W-A-CHILD"), ["AUTHOR-LOCK-CONFLICT"] + dual),
+            ("never wrote", both_wrote(writer_locks={"W-A": "engine-gamma"}),
+             writer("engine-gamma", model="gamma-code"), dual),
+        ]
+        for label, snapshot, req, codes in cases:
+            with self.subTest(case=label):
+                self.assertRefusedEverywhere(req, snapshot, codes)
+
+    def test_registration_does_not_let_a_family_become_the_second_author(self):
+        snapshot = {**beta_wrote(), "registry": {"high_risk": ["W-A"], "writer_locks": {"W-A": "engine-alpha"}}}
+        self.assertRefusedEverywhere(writer("engine-alpha"), snapshot, ["AUTHOR-LAUNCH-SECOND-FAMILY"])
+
+    def test_neither_author_regains_review_before_or_after_resuming(self):
+        snapshot = both_wrote(writer_locks={"W-A": "engine-alpha"})
+        # A resumed write as the executor records it; vectors cover the permit the reference itself issues.
+        permit = {"type": "permit", "permit_id": "p-r", "work_id": "W-A", "family": "engine-alpha", "role": "code",
+                  "exception_id": None}
+        resumed = {**snapshot, "permits": [permit],
+                   "runs": snapshot["runs"] + [{"work_id": "W-A", "engine": "engine-alpha", "role": "code",
+                                                "run_id": "run-r", "actual_engine_families": ["engine-alpha"]}]}
+        reasons = {"engine-alpha": "review-author", "engine-beta": "review-author",
+                   "engine-gamma": "review-high-risk-family"}
+        for label, state in (("before", snapshot), ("after", resumed)):
+            for engine, reason in reasons.items():
+                with self.subTest(state=label, engine=engine):
+                    req = {"engine": engine, "role": "review", "work_id": "W-A", "risk": "high"}
+                    result = gate.evaluate(req, state, policy(), "permit")
+                    self.assertEqual((result["allowed"], result["codes"], result["reason"]),
+                                     (False, ["AUTHOR-LAUNCH-DENIED"], reason))
+                    self.assertIsNone(gate.issue_permit(req, state, policy(), "p-review")["permit"])
+        self.assertRefusedEverywhere(writer("engine-beta"), resumed,
+                                     ["AUTHOR-LOCK-MISMATCH", "AUTHOR-LAUNCH-DUAL-EXISTING"])
+
+    def test_resuming_leaves_authors_and_lock_unchanged(self):
+        snapshot = both_wrote(writer_locks={"W-A": "engine-alpha"})
+        out = gate.issue_permit(writer("engine-alpha", run_id="run-r", model="alpha-code"), snapshot, policy(), "p-r")
+        self.assertIsNotNone(out["permit"], out["result"]["codes"])
+        again = gate.evaluate(writer("engine-alpha"), {**snapshot, "permits": [out["permit"]]}, policy(), "permit")
+        self.assertEqual((again["allowed"], again["authors_before"], again["lock_before"]),
+                         (True, self.PAIR, {"state": "locked", "family": "engine-alpha"}))
+
+    def test_normal_risk_with_a_registered_lock_is_unchanged(self):
+        snapshot = both_wrote(high=False, writer_locks={"W-A": "engine-alpha"})
+        result = gate.evaluate(writer("engine-alpha"), snapshot, policy())
+        self.assertEqual((result["allowed"], result["missing_approval"], result["exception_id"]), (True, None, None))
+        self.assertRefusedEverywhere(writer("engine-beta"), snapshot, ["AUTHOR-LOCK-MISMATCH"])
+        result = gate.evaluate(writer("engine-beta"), snapshot, policy(writer_lock_scope="high"), "permit")
+        self.assertEqual((result["allowed"], result["risk"]), (True, "normal"))
 
 
 class RecordTests(unittest.TestCase):
