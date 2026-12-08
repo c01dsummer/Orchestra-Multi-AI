@@ -15,7 +15,7 @@
 2. **写方锁**：第一个获准执行的非复审启动锁定写方家族；成功、失败、超时、空输出都不释放。
 3. **探测隔离**：连通性或状态探测只能走当日、本助手、独立的临时编号，在中性目录里发固定的最小提示，不挂业务任务，不加载业务指令。
 4. **失败默拒**：来源读不了、格式坏、锁取不到、隔离无法证明，一律拒绝，不猜。
-5. **不恢复模型复审**：已经两家都写过的任务，门禁不会让它重新具备模型复审资格。
+5. **不恢复模型复审**：已经两家都写过的任务，门禁不会让它重新具备模型复审资格。按受管登记放行原写家续写（第五节）也一样，两家作者都不重新取得复审资格。
 
 ## 二、名词
 
@@ -66,6 +66,7 @@
 ```text
 lock = 写方锁(A, 受管登记的写方锁)                  # none | locked(家族) | conflict | unknown
 E    = {engine} ∪ {受管表识别出的解析后模型家族}
+续写 = 受管登记的写方锁在关联集内恰为一家 F（派生锁不算），F ∈ 成对家族 ∩ A，且 E = {F}
 若 E 含两家及以上                                    → AUTHOR-FAMILY-PREFLIGHT
 若 高风险，模型已解析却识别不出家族，且入口不能证明只连到 engine 这一家
                                                      → AUTHOR-FAMILY-UNPROVABLE
@@ -75,9 +76,12 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
     lock 为 locked(F)，engine ≠ F，且例外未带 lock_exception
                                                      → AUTHOR-LOCK-MISMATCH
 若 高风险，成对家族 ⊆ A ∪ E，且没有核对通过的例外：
-    成对家族 ⊆ A（已双作者，不因本次没有新增而放行）  → AUTHOR-LAUNCH-DUAL-EXISTING
-    否则                                             → AUTHOR-LAUNCH-SECOND-FAMILY
+    成对家族 ⊆ A（已双作者，不因本次没有新增而放行），且不是续写
+                                                     → AUTHOR-LAUNCH-DUAL-EXISTING
+    成对家族 ⊄ A                                     → AUTHOR-LAUNCH-SECOND-FAMILY
 ```
+
+续写只解除 `AUTHOR-LAUNCH-DUAL-EXISTING` 这一条，别的码照报，条件与边界见第五节。
 
 ### 诊断码
 
@@ -90,7 +94,7 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 | `AUTHOR-LOCK-CONFLICT` | 关联任务的写方锁登记互相冲突 | 负责人核实后修正登记 |
 | `AUTHOR-LOCK-UNKNOWN` | 已有多家作者且没有核实登记 | 核实原写家，经批准登记写方锁 |
 | `AUTHOR-LOCK-MISMATCH` | 写方锁属于另一家 | 带 `lock_exception` 的受管例外 |
-| `AUTHOR-LAUNCH-DUAL-EXISTING` | 高风险关联集已有成对两家作者 | 先登记写方锁（否则同时报 `AUTHOR-LOCK-UNKNOWN`，例外不可用），再用受管例外；之后仍不恢复模型复审 |
+| `AUTHOR-LAUNCH-DUAL-EXISTING` | 高风险关联集已有成对两家作者，且本次不是原写家续写 | 原写家：核实后经批准在受管登记写方锁（否则同时报 `AUTHOR-LOCK-UNKNOWN`），即可续写，不需要例外（第五节）；其他家族不能借登记接手，只能在登记后另用带 `lock_exception` 的受管例外（未登记时例外不可用）；之后都不恢复模型复审 |
 | `AUTHOR-LAUNCH-SECOND-FAMILY` | 本次启动会让第二家成为高风险作者 | 受管例外；scope 为 all 时通常同时报 `AUTHOR-LOCK-MISMATCH`，须带 `lock_exception`；之后仍不恢复模型复审 |
 | `AUTHOR-LOCK-BUSY` | 全局启动锁在有限等待内取不到 | 不可解除；稍后用同一身份重试 |
 | `AUTHOR-PERMIT-READ`、`AUTHOR-PERMIT-WRITE`、`AUTHOR-PERMIT-FORMAT` | 许可账本或锁读不了、写不进或格式坏 | 不可解除；修复状态后用同一身份重试 |
@@ -117,6 +121,10 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 - **关联变化**：新的 parents 关系把两个不同家族的关联集连在一起时，锁变为 unknown 或 conflict，受影响的启动暂停，双方记录都保留。
 - **作用范围** `writer_lock_scope`：`all` 为默认，所有风险等级都按锁拒绝；`high` 只对高风险按锁拒绝。在 all 下，跨家情形大多先被写方锁挡住，第二家规则仍作为独立判定和审计口径保留。是否改为 high 由使用者按自己的风险规则决定。
 - **迁移**：派生规则本身就是迁移，不写任何记录。已有多家历史的任务启用后会被阻塞，直到负责人核实并经批准登记写方锁。
+- **原写家续写**：高风险关联集已有成对两家作者时，下列条件全部满足才放行原写家 F 续写，不需要例外：受管登记的写方锁在关联集内恰好只指向 F；F 是成对家族之一，并且已记入作者家族 A；本次 `engine` 与解析出的家族都只有 F。派生锁不算登记。写方锁来自不受信登记、登记读不了或结构坏，在读来源时就拒绝；登记冲突（conflict）、没有登记（unknown）、登记的家族不在成对家族或不在 A 中，都不放行。
+  - 另一家不能借此接手：仍报 `AUTHOR-LOCK-MISMATCH` 与 `AUTHOR-LAUNCH-DUAL-EXISTING`，只能按第七节另行使用带 `lock_exception` 的受管例外。
+  - 续写不恢复模型复审：两家仍都是作者，都不能复审。
+  - 执行器只核对登记的来源、唯一性，以及登记家族是否为已记录的成对作者，**不认证**登记所称原写家的真伪；信任来自受管发布流程，与第七节同一口径。
 - **临时编号**同样受锁约束；撞锁只能等待或改读本地状态，不能换编号。
 
 ## 六、探测隔离
@@ -144,7 +152,7 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
   - 文档另有 `revoked` 列表。
 - **核对顺序**：引用或文档格式不符 `AUTHOR-EXCEPTION-FORMAT`；文档读不到 `AUTHOR-EXCEPTION-SOURCE`；没有该 id `AUTHOR-EXCEPTION-NOT-FOUND`；已撤销 `AUTHOR-EXCEPTION-REVOKED`；不在有效期或时间无法证明 `AUTHOR-EXCEPTION-EXPIRED`；已被任一许可引用（作废的也算）`AUTHOR-EXCEPTION-CONSUMED`；批准的输入等于固定探测提示的摘要或用途不是 work `AUTHOR-EXCEPTION-PROBE`；任务、新家族、角色、用途不符 `AUTHOR-EXCEPTION-MISMATCH`；关联集摘要、启动前作者家族或写方锁有变化（锁为 unknown 或 conflict 时例外不可用）`AUTHOR-EXCEPTION-SCOPE`；权威许可阶段提示摘要不符 `AUTHOR-EXCEPTION-INPUT`。
 - **原子消费**：早检核对除提示摘要外的各项，不消费。权威许可在全局锁内复核，把 `exception_id` 写进同一条许可，即为消费：并发复用最多一个成功，崩溃遗留不会重复执行。
-- **效果**：例外只放行这一次写作。用后关联集已有两家作者，非复审启动会被 `AUTHOR-LOCK-UNKNOWN`、`AUTHOR-LAUNCH-DUAL-EXISTING` 拒绝，高风险复审仍被复审门禁拒绝。**例外不恢复模型复审。**复审、探测与后台调度不接受例外。
+- **效果**：例外只放行这一次写作。用后关联集已有两家作者：没有受管写方锁登记时，非复审启动会被 `AUTHOR-LOCK-UNKNOWN`、`AUTHOR-LAUNCH-DUAL-EXISTING` 拒绝；核实并登记原写家后只有原写家可以续写（第五节），其他家族仍须另行批准的例外。高风险复审仍被复审门禁拒绝。**例外与原写家续写都不恢复模型复审。**复审、探测与后台调度不接受例外。
 - **信任边界**：执行器只校验批准的形状，以及它与本次启动是否精确对应，**不认证** `approval_source`、`approval_digest`、`verified_by` 的真伪；信任来自受管发布流程，即合并并经授权安装后的配置。同一用户任意改写本地配置，超出自校验能力。每一次第二家写作例外都应逐任务、逐次另行批准，并经受管发布流程写入。
 
 ## 八、启动许可
@@ -214,3 +222,4 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 - 本契约不能阻止同一用户直接改写本地配置或账本。
 - 人工合并与安装入口不受本门禁强制。
 - 写方锁 scope 为 all 时，已有多家历史的任务在启用后会被阻塞，直到核实登记。
+- 原写家续写依赖受管写方锁登记的真实性：门禁核对登记来自受管来源、在关联集内唯一、指向已记录的成对作者，但不能证明登记的家族确实最先写入。

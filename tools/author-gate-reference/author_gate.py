@@ -377,7 +377,8 @@ def writer_lock(authors, registered):
 
 def launch_decision(engine, role, risk, model, harness, authors, registered, policy, exception=None):
     """{allowed, codes, lock}: every violated rule in order, the first one reported. A review takes no lock and
-    adds no author; the review gate decides it. A declaration (ack) is never an input here."""
+    adds no author; the review gate decides it. A declaration (ack) is never an input here. REGISTERED holds
+    only the managed registry's writer locks of the linked set, never a derived or untrusted one."""
     authors = frozenset(authors)
     lock = writer_lock(authors, registered)
     if role == "review":
@@ -398,8 +399,15 @@ def launch_decision(engine, role, risk, model, harness, authors, registered, pol
     elif state == LOCKED and engine != family and not (exception and exception["lock_exception"]):
         codes.append("AUTHOR-LOCK-MISMATCH")
     pair = set(policy["high_risk_pair"])
+    # Once both pair families wrote, only the original writer may resume, and only on the managed registry's
+    # word: one registered writer for the whole linked set, a pair family already recorded as an author, and
+    # this launch that family alone. The other family cannot take over this way; no author becomes a reviewer.
+    resumes = set(registered.values()) == {engine} and families == {engine} and engine in pair & authors
     if risk == "high" and pair <= (authors | families) and not exception:
-        codes.append("AUTHOR-LAUNCH-DUAL-EXISTING" if pair <= authors else "AUTHOR-LAUNCH-SECOND-FAMILY")
+        if not pair <= authors:
+            codes.append("AUTHOR-LAUNCH-SECOND-FAMILY")
+        elif not resumes:
+            codes.append("AUTHOR-LAUNCH-DUAL-EXISTING")
     return {"allowed": not codes, "codes": codes, "lock": lock}
 
 
