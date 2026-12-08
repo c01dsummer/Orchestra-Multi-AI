@@ -257,6 +257,18 @@ class VectorTests(unittest.TestCase):
         label, ok, mismatches = gate.run_document(document)[0]
         self.assertEqual((label, ok, mismatches), (document["vectors"][0]["id"], False, ["codes"]))
 
+    def test_an_omitted_permit_id_leaves_the_label_and_a_readable_permit(self):
+        # Labels stay the entry id and id#step even at the longest legal id; the permit issued in place of a stated
+        # id is still a ledger line the next launch reads as an author, not as a corrupt record.
+        vector_id, sequence_id = "v" + "x" * 127, "s" + "x" * 127
+        issue = {"stage": "permit", "request": writer("engine-beta"),
+                 "expect": {"allowed": True, "codes": [], "permit": {"run_id": "run-1", "family": "engine-beta"}}}
+        after = {"request": writer("engine-alpha"), "expect": {"allowed": False, "codes": ["AUTHOR-LOCK-MISMATCH"]}}
+        document = {**vectors(), "vectors": [{"id": vector_id, "snapshot": {}, **issue}],
+                    "sequences": [{"id": sequence_id, "snapshot": {}, "steps": [issue, after]}]}
+        self.assertEqual(gate.run_document(document), [(vector_id, True, []), (sequence_id + "#1", True, []),
+                                                       (sequence_id + "#2", True, [])])
+
 
 class DecisionTests(unittest.TestCase):
     def test_inputs_are_never_modified_and_the_result_is_deterministic(self):
@@ -962,7 +974,9 @@ class DeliveryVoidTests(unittest.TestCase):
                  ("void of another id after", [permit, void_line("p-2")], counted, "verified"),
                  ("other task's void before", [void_line("p-1", "W-C"), permit], counted, "verified"),
                  ("other task's void after", [permit, void_line("p-1", "W-C")], corrupt, "invalid"),
-                 ("malformed void after", [permit, dict(void_line("p-1"), reason="crashed")], corrupt, "invalid")]
+                 ("malformed void after", [permit, dict(void_line("p-1"), reason="crashed")], corrupt, "invalid"),
+                 ("other task's malformed void after", [permit, dict(void_line("p-1", "W-C"), reason="crashed")],
+                  counted, "verified")]
         for label, ledger, codes, verdict in cases:
             with self.subTest(case=label):
                 # Launch: the next writer of another family sees the permit as an author, as cancelled, or as corrupt.
