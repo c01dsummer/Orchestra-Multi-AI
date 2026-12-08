@@ -318,6 +318,17 @@ def _view(request, snapshot, policy, warnings):
             raise _Refusal(["AUTHOR-PERMIT-FORMAT"])
         else:
             warnings.append("permit-record-outside-set-skipped")
+    # One permit id names one permit, and a void the permit of its own task recorded before it. A collision that
+    # touches the linked set is a corrupt ledger, refused before any author is counted; one outside it is skipped.
+    first = {}
+    for record in records:
+        earlier = first.get(record["permit_id"])
+        if record["type"] == "permit":
+            first.setdefault(record["permit_id"], record)
+        if earlier is not None and (record["type"] == "permit" or earlier["work_id"] != record["work_id"]):
+            if {earlier["work_id"], record["work_id"]} & ids:
+                raise _Refusal(["AUTHOR-PERMIT-FORMAT"])
+            warnings.append("permit-record-outside-set-skipped")
     # Authors: registries, every non-review run (failed, empty and timed-out alike) and every permit not voided.
     if any(HUMAN in document.get("authors", {}).get(wid, []) for document, trusted in registries if not trusted
            for wid in ids):
@@ -377,12 +388,11 @@ def writer_lock(authors, registered):
 
 def launch_decision(engine, role, risk, model, harness, authors, registered, policy, exception=None):
     """{allowed, codes, lock}: every violated rule in order, the first one reported. A review takes no lock and
-    adds no author; the review gate decides it. A declaration (ack) is never an input here. REGISTERED holds
-    only the managed registry's writer locks of the linked set, never a derived or untrusted one."""
+    adds no author; only its family is checked here, and the review gate decides the rest. A declaration (ack)
+    is never an input here. REGISTERED holds only the managed registry's writer locks of the linked set, never a
+    derived or untrusted one."""
     authors = frozenset(authors)
     lock = writer_lock(authors, registered)
-    if role == "review":
-        return {"allowed": True, "codes": [], "lock": lock}
     resolved = model_family(model, policy)
     families = {engine} | ({resolved} if resolved else set())
     codes = []
@@ -391,6 +401,8 @@ def launch_decision(engine, role, risk, model, harness, authors, registered, pol
     harness = harness or policy["default_harness"].get(engine)
     if risk == "high" and model and resolved is None and policy["harness_families"].get(harness) != engine:
         codes.append("AUTHOR-FAMILY-UNPROVABLE")
+    if role == "review":
+        return {"allowed": not codes, "codes": codes, "lock": lock}
     state, family = lock if policy["writer_lock_scope"] == "all" or risk == "high" else (NONE, None)
     if state == CONFLICT:
         codes.append("AUTHOR-LOCK-CONFLICT")
@@ -540,14 +552,23 @@ def evaluate(request, snapshot, policy, stage="early"):
         facts.update(linked_ids=sorted(ids), authors_before=sorted(authors),
                      lock_before={"state": lock[0], "family": lock[1]})
         facts["risk"] = risk = _risk(request, ids, registries, policy)
+        decide = lambda exception=None: launch_decision(
+            request["engine"], request["role"], risk, request["model"], request["harness"], authors, registered,
+            policy, exception)
         if request["role"] == "review":
-            # The review gate under the same snapshot: no author may review, nor a family the authors do not allow.
+            # The resolved model must be the engine's family before the review gate can judge that family; then
+            # the review gate under the same snapshot: no author may review, nor a family the authors do not allow.
+            decision = decide()
+            if not decision["allowed"]:
+                raise _Refusal(decision["codes"])
             if request["engine"] in authors:
                 _deny("review-author")
             if not authors:
                 _deny("review-no-author")
             if any(request["engine"] not in policy["reviewers"].get(a, []) for a in authors - {HUMAN}):
                 _deny("review-pairing")
+            if stage == "permit" and "permit_write" in snapshot["unavailable"]:
+                raise _Refusal([UNAVAILABLE["permit_write"]])
             return result(True, [])
         info = snapshot["adhoc"].get(request["work_id"])
         independent = (info is not None and info["day"] == request["today"]
@@ -563,9 +584,6 @@ def evaluate(request, snapshot, policy, stage="early"):
                 raise _Refusal(["PROBE-IDENTITY"])
             _probe_cwd(request["cwd"], policy["probe"]["instruction_files"])
             _probe_home(request["home"])
-        decide = lambda exception=None: launch_decision(
-            request["engine"], request["role"], risk, request["model"], request["harness"], authors, registered,
-            policy, exception)
         exception = None
         if request["exception_id"]:
             exception, code = _exception(request, snapshot, policy, ids, authors, lock, records, purpose, stage)
@@ -634,8 +652,8 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None):
 
     A v2 row names exactly one permit, by id and digest, of its own task, family and role and its own run (or
     the outer run an isolated entry signed for, OUTER_RUN_ID). No other row may name it, a voided permit cannot
-    stand behind a recorded run, and the actual families are the permit's one family. Older rows are legacy:
-    reported, and failed only with REQUIRE (delivery entries)."""
+    stand behind a recorded run (a void counts only after the permit, as at launch), and the actual families are
+    the permit's one family. Older rows are legacy: reported, and failed only with REQUIRE (delivery entries)."""
     if not isinstance(row, dict) or not isinstance(rows, list):
         return "invalid", ["run record unreadable"]
     if row.get("author_launch_policy") != POLICY:
@@ -645,10 +663,11 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None):
         return "missing", ["launch permit missing"]
     if not isinstance(records, list) or not all(isinstance(r, dict) and "type" in r for r in records):
         return "invalid", ["launch permit ledger unreadable"]
-    issued = [r for r in records if r["type"] == "permit" and r.get("permit_id") == permit_id]
+    issued = [i for i, r in enumerate(records) if r["type"] == "permit" and r.get("permit_id") == permit_id]
     if len(issued) != 1:
         return ("missing", ["launch permit missing"]) if not issued else ("invalid", ["launch permit not unique"])
-    permit, = issued
+    index, = issued
+    permit = records[index]
     errors = []
     if sum(isinstance(r, dict) and r.get("launch_permit_id") == permit_id for r in rows) != 1:
         errors.append("launch permit named by several runs")
@@ -659,7 +678,7 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None):
         errors.append("launch permit identity mismatch")
     if permit.get("run_id") != row.get("run_id") and not (outer_run_id and permit.get("run_id") == outer_run_id):
         errors.append("launch permit run mismatch")
-    if any(r["type"] == "void" and r.get("permit_id") == permit_id for r in records):
+    if any(r["type"] == "void" and r.get("permit_id") == permit_id for r in records[index + 1:]):
         errors.append("launch permit voided but the run is recorded")
     if row.get("actual_engine_families") != [permit.get("family")]:
         errors.append("actual engine families differ from the launch permit")

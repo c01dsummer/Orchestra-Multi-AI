@@ -52,16 +52,16 @@
    - 全局锁取不到 `AUTHOR-LOCK-BUSY`；
    - 登记读不了 `AUTHOR-SOURCE-REGISTRY-READ`，结构坏 `AUTHOR-SOURCE-REGISTRY-FORMAT`；关联集内 parents 关系无效 `AUTHOR-SOURCE-RELATIONS`；关联集内作者或写方锁登记无效，或写方锁来自不受信登记，`AUTHOR-SOURCE-REGISTRY-ENTRY`；
    - 运行记录读不了 `AUTHOR-SOURCE-LEDGER-READ`，解码失败 `AUTHOR-SOURCE-LEDGER-FORMAT`，关联集内记录写着未知家族 `AUTHOR-SOURCE-LEDGER-ENTRY`；
-   - 许可账本读不了 `AUTHOR-PERMIT-READ`，关联集内记录损坏 `AUTHOR-PERMIT-FORMAT`；
+   - 许可账本读不了 `AUTHOR-PERMIT-READ`，关联集内记录损坏 `AUTHOR-PERMIT-FORMAT`；许可编号冲突（同一 `permit_id` 有多条许可，或作废记录与它之前的同 id 许可不属同一任务）只要涉及关联集内的编号，也是 `AUTHOR-PERMIT-FORMAT`，在计算作者集之前判定；
    - 不受信登记在关联集内写了 `human`：拒绝。
    - 关联集外的坏历史只告警跳过，不升级为全局拒绝。
 6. 风险：关联集内任一编号登记为高风险，即按高风险。已登记高风险却自报 normal、复审未显式写风险、高风险复审不是成对家族：拒绝。
-7. 复审：不抢锁、不计作者，交给复审门禁。复审家族属于作者家族、作者集为空，或不在全部作者的 `reviewers` 允许列表中时拒绝，与 [跨家复审](../process/review.md) 同一规则。放行的复审同样签许可，供交付证据检查。
+7. 复审：不抢锁、不计作者，交给复审门禁。复审先按硬判定的家族两条核对本次家族 E（`AUTHOR-FAMILY-PREFLIGHT`、`AUTHOR-FAMILY-UNPROVABLE`，条件相同），复审家族才确定为 `engine`。复审家族属于作者家族、作者集为空，或不在全部作者的 `reviewers` 允许列表中时拒绝，与 [跨家复审](../process/review.md) 同一规则。放行的复审同样签许可，供交付证据检查；写不进同样 `AUTHOR-PERMIT-WRITE`。
 8. 临时编号与探测身份、目录、用户级指令（第六节）：`PROBE-IDENTITY`、`PROBE-ISOLATION-CWD`、`PROBE-ISOLATION-UNVERIFIED`。
 9. 引用例外时先核对例外（第七节）。例外不可用时，例外码为主码，其余硬判定码随后。
 10. 硬判定（下方伪代码）。
 11. 要求知情声明的正式任务，声明须逐字等于 `〈任务编号〉:〈家族〉:〈角色〉`。声明排在硬判定之后，不解除任何拒绝。
-12. 权威许可阶段写许可失败：`AUTHOR-PERMIT-WRITE`。
+12. 权威许可阶段写许可失败（复审许可也一样）：`AUTHOR-PERMIT-WRITE`。
 
 ```text
 lock = 写方锁(A, 受管登记的写方锁)                  # none | locked(家族) | conflict | unknown
@@ -178,7 +178,7 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 | `entry` | 签发入口的标签，由使用者定义（如宿主普通入口、隔离入口外层） |
 | `issued_at` | 带时区的签发时间 |
 
-- **作废记录**：`type` 为 void，另有 `permit_id`、`run_id`、`work_id`、`reason`（固定为 never_started）、`entry`、`voided_at`。void 只对在它之前出现的同 id 许可有效。
+- **作废记录**：`type` 为 void，另有 `permit_id`、`run_id`、`work_id`、`reason`（固定为 never_started）、`entry`、`voided_at`。void 只对在它之前出现的同 id 许可有效，`work_id` 须与该许可相同。`permit_id` 在账本内唯一；编号冲突按第四节第 5 步处理。
 - **许可摘要** `permit_sha256`：许可记录规范 JSON（键排序、无多余空格、保留 UTF-8）的 SHA-256。运行记录写入 `launch_permit_id`、`launch_permit_sha256`，另带 `author_launch_policy`（值为 author-launch/v2）与 `purpose`。
 - **只读核查**（可选）：列出没有运行结果、也未作废的许可，供负责人核对；只读，不修改。
 
@@ -197,7 +197,7 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 - 许可在同一许可账本中存在且唯一，`launch_permit_sha256` 等于许可摘要；
 - `work_id`、`engine`（对应许可的 `family`）、`role` 一致，`run_id` 一致，或隔离入口经可核对的记录对应到外层许可；
 - 同一许可只被一条运行记录引用；
-- 许可未被作废（作废了却有运行记录，视为矛盾）；
+- 许可未被作废（只看许可之后的同 id 作废记录，与启动判定同一口径；作废了却有运行记录，视为矛盾）；
 - `actual_engine_families` 恰为 `[许可家族]`。
 
 结论为 verified、invalid、missing 或 legacy。旧记录（无策略字段或旧版本）默认只标 legacy，不追溯判失败；交付入口使用严格模式，旧记录与无许可记录一律失败。人工合并、安装等只靠人记得检查的入口不受门禁强制，不能报成受保护。

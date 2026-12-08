@@ -17,6 +17,8 @@ PROCESSES = ("dispatch", "handoff", "review", "merge", "change-rules", "sync", "
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".venv", "node_modules", "build", "dist", "state"}
 SKIP_SUFFIXES = (".pyc", ".pyo", ".tar.gz", ".tmp", ".sqlite3", ".sqlite3-shm",
                  ".sqlite3-wal", ".lock", ".jsonl", ".log")
+# The vector id syntax of tools/author-gate-reference (its NAME); the checker does not import the reference.
+VECTOR_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
 
 
 def fail(message):
@@ -231,7 +233,8 @@ def author_gate_vectors():
             "作者门禁向量格式无效。")
     items = document["vectors"] + document["sequences"]
     ids = [item.get("id") if isinstance(item, dict) else None for item in items]
-    require(all(nonempty(value) for value in ids) and len(ids) == len(set(ids)), "作者门禁向量编号缺失或重复。")
+    require(all(isinstance(value, str) and VECTOR_ID.fullmatch(value) for value in ids)
+            and len(ids) == len(set(ids)), "作者门禁向量编号缺失、无效或重复。")
 
 
 def files_under(directory):
