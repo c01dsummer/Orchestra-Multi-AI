@@ -867,6 +867,18 @@ class WriterResumeTests(unittest.TestCase):
         result = gate.evaluate(writer("engine-beta"), snapshot, policy(writer_lock_scope="high"), "permit")
         self.assertEqual((result["allowed"], result["risk"]), (True, "normal"))
 
+    def test_an_empty_stated_risk_is_refused_rather_than_read_as_omitted(self):
+        # "" is written but is neither normal nor high (contract section 6); a managed high risk does not fill it in.
+        for label, high, risk in (("normal", False, "normal"), ("managed high", True, "high")):
+            with self.subTest(task=label):
+                snapshot = both_wrote(high=high, writer_locks={"W-A": "engine-alpha"})
+                self.assertRefusedEverywhere(writer("engine-alpha", risk=""), snapshot, ["AUTHOR-LAUNCH-DENIED"])
+                self.assertEqual(gate.evaluate(writer("engine-alpha", risk=""), snapshot, policy())["reason"],
+                                 "risk-invalid")
+                # The same original writer leaving the risk out still resumes.
+                result = gate.evaluate(writer("engine-alpha"), snapshot, policy(), "permit")
+                self.assertEqual((result["allowed"], result["risk"]), (True, risk))
+
 
 class RecordTests(unittest.TestCase):
     def test_permit_record_fields_and_canonical_digest(self):
