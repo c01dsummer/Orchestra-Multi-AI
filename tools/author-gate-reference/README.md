@@ -19,9 +19,11 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 
 | 函数 | 作用 |
 | --- | --- |
-| `evaluate(request, snapshot, policy, stage="early")` | 一次启动的判定；`stage` 为 early（早检，例外不比对提示摘要）或 permit（权威许可） |
-| `issue_permit(request, snapshot, policy, permit_id, at, entry)` | 权威许可的纯计算版本：放行时返回许可记录与 `permit_sha256`，拒绝时返回拒绝审计记录；不写任何文件 |
-| `permit_evidence(row, rows, records, require=False, outer_run_id=None)` | 一条运行记录的交付证据结论：verified、invalid、missing 或 legacy，附错误说明 |
+| `evaluate(request, snapshot, policy, stage="early")` | 一次启动的判定；`stage` 为 early（早检，例外不比对提示摘要）或 permit（权威许可的判定，不核对运行标识与许可编号） |
+| `issue_permit(request, snapshot, policy, permit_id, at, entry)` | 权威许可的纯计算版本：放行时返回许可记录与 `permit_sha256`，拒绝时返回拒绝审计记录；不写任何文件。判定放行后再核对许可行本身，排在全部判定码之后：`run_id` 须为可用编号，否则 `AUTHOR-LAUNCH-DENIED`（reason 为 run-id）；`permit_id` 须为可用编号且未被 `snapshot.permits` 中任一行使用（作废记录、损坏行也算），否则 `AUTHOR-PERMIT-WRITE`（reason 为 permit-id） |
+| `permit_evidence(row, rows, records, require=False, outer_run_id=None)` | 一条运行记录的交付证据结论：verified、invalid、missing 或 legacy，附错误说明。v2 记录的 `run_id` 须为可用编号，两侧缺失不算一致；`outer_run_id` 是调用方已核对的外层运行标识，同样须可用；许可行格式、作废与编号冲突按启动判定的口径读取 |
+
+可用编号：ASCII 字母或数字开头，其后为字母、数字或 `._-`，至多 128 个字符；`work_id`、`permit_id`、`run_id`、例外 id 都用这一语法。
 | `run_document(document)` | 逐条核对向量文件，返回每条的编号、是否通过与不符的字段名 |
 
 入参不会被修改。所有拒绝都带固定诊断码，异常输入一律默拒，不抛出异常（`stage` 取值非法除外，那是调用方错误）。
@@ -69,13 +71,13 @@ python3 -B -m unittest discover -s tools/author-gate-reference -v
 | `cwd` | 探测目录：null 表示由运行器自建；否则为调用方的核查结果 `absolute`、`real_directory`、`owned_by_caller`、`mode`、`empty`、`names_on_path` |
 | `home` | 用户级指令核查结果：`instruction_files_present`、`entry_masks_home` |
 | `exception_id`、`input_sha256`、`now` | 例外引用、本次提示字节摘要、带时区的当前时间 |
-| `run_id`、`auth_resolved` | 写入许可记录的运行标识与最终凭据档位标签 |
+| `run_id`、`auth_resolved` | 写入许可记录的运行标识与最终凭据档位标签；`run_id` 在 `issue_permit` 中必填（隔离入口为外层运行标识），早检与 `evaluate` 可省略 |
 
 ## 输出
 
 `evaluate` 返回 `allowed`、`code`（主码）、`codes`、`reason`、`missing_approval`、`purpose`、`affects_lock`（放行的非复审启动为 true）、`exception_id`、`work_id`、`engine`、`role`、`risk`、`linked_ids`、`authors_before`、`lock_before` 与 `warnings`（关联集外被跳过的坏历史）。
 
-`AUTHOR-LAUNCH-DENIED` 的 `reason` 取值：request、snapshot、risk-required、risk-conflict、risk-invalid、review-ack、review-high-risk-family、review-author、review-no-author、review-pairing、human-author-untrusted、adhoc-identity、adhoc-role、ack，以及形状检查没有预见的异常输入 unexpected（同样默拒）。`PROBE-ISOLATION-CWD` 的 `reason` 指出未通过的核查项，`PROBE-PURPOSE-CONFLICT` 的 `reason` 指出矛盾类型。
+`AUTHOR-LAUNCH-DENIED` 的 `reason` 取值：request、snapshot、risk-required、risk-conflict、risk-invalid、review-ack、review-high-risk-family、review-author、review-no-author、review-pairing、human-author-untrusted、adhoc-identity、adhoc-role、ack、run-id（只由 `issue_permit` 给出），以及形状检查没有预见的异常输入 unexpected（同样默拒）。`AUTHOR-PERMIT-WRITE` 的 `reason` 为 permit-id 时指拟用的许可编号无效或已被占用，写入不可用时为 null。`PROBE-ISOLATION-CWD` 的 `reason` 指出未通过的核查项，`PROBE-PURPOSE-CONFLICT` 的 `reason` 指出矛盾类型。
 
 ## 向量格式
 
@@ -86,4 +88,4 @@ vectors    [{id, covers, note, policy?（浅覆盖共用策略）, snapshot, sta
 sequences  [{id, covers, note, policy?, snapshot, steps}]
 ```
 
-`expect` 中出现的键逐一与判定结果比较；`permit` 只比较给出的许可字段，为 null 表示不应签发许可。序列的步骤共用一份快照：带 `request` 的步骤是一次启动，权威许可放行时把许可追加进快照；`{"run": 运行记录}` 追加运行记录；`{"void": {"permit_id", "work_id"}}` 追加作废记录。序列只模拟锁内串行，不代替真实并发或崩溃测试。
+`expect` 中出现的键逐一与判定结果比较；`permit` 只比较给出的许可字段，为 null 表示不应签发许可。序列的步骤共用一份快照：带 `request` 的步骤是一次启动，权威许可放行时把许可追加进快照；`{"run": 运行记录}` 追加运行记录；`{"void": {"permit_id", "work_id"}}` 追加作废记录。要签发许可的权威许可步骤，`request` 须带 `run_id`；`permit_id` 省略时取 `p-〈编号〉`，它本身须是可用编号且未被占用（序列步骤的编号含 `#`，须显式给出）。序列只模拟锁内串行，不代替真实并发或崩溃测试。

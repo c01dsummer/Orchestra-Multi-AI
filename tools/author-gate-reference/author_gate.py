@@ -243,19 +243,25 @@ def _relations(registries):
     return relations
 
 
-def _valid_record(record, families):
+def _valid_permit(record, families):
+    """A well-formed permit line (a dict) of one of FAMILIES; the launch and the delivery check read it alike."""
     # FAMILIES is a tuple: membership never hashes an untrusted value.
-    if not isinstance(record, dict):
-        return False
     keys = set(record)
-    if record.get("type") == "permit":
-        return ({"type", "permit_id", "work_id", "family", "role", "exception_id"} <= keys <= set(PERMIT_FIELDS)
-                and _name(record["permit_id"]) and _name(record["work_id"]) and record["family"] in families
-                and record["role"] in ROLES and (record["exception_id"] is None or _name(record["exception_id"])))
-    if record.get("type") == "void":
-        return ({"type", "permit_id", "work_id", "reason"} <= keys <= set(VOID_FIELDS)
-                and _name(record["permit_id"]) and _name(record["work_id"]) and record["reason"] == "never_started")
-    return False
+    return (record.get("type") == "permit"
+            and {"type", "permit_id", "work_id", "family", "role", "exception_id"} <= keys <= set(PERMIT_FIELDS)
+            and _name(record["permit_id"]) and _name(record["work_id"]) and record["family"] in families
+            and record["role"] in ROLES and (record["exception_id"] is None or _name(record["exception_id"])))
+
+
+def _valid_void(record):
+    """A well-formed void line (a dict); the launch and the delivery check read it alike."""
+    keys = set(record)
+    return (record.get("type") == "void" and {"type", "permit_id", "work_id", "reason"} <= keys <= set(VOID_FIELDS)
+            and _name(record["permit_id"]) and _name(record["work_id"]) and record["reason"] == "never_started")
+
+
+def _valid_record(record, families):
+    return isinstance(record, dict) and (_valid_permit(record, families) or _valid_void(record))
 
 
 def active_permits(records):
@@ -270,7 +276,7 @@ def active_permits(records):
 
 
 def _view(request, snapshot, policy, warnings):
-    """(ids, authors, registered writer locks, valid permit records, registries) of the linked task set."""
+    """(ids, authors, registered writer locks, registries) of the linked task set; every ledger line is a dict."""
     families = tuple(policy["families"])
     unavailable = snapshot["unavailable"]
     if "launch_lock" in unavailable:
@@ -345,7 +351,7 @@ def _view(request, snapshot, policy, warnings):
         if permit["work_id"] in ids and permit["role"] != "review":
             authors.add(permit["family"])
     registered = {wid: family for wid, family in registries[1][0].get("writer_locks", {}).items() if wid in ids}
-    return ids, frozenset(authors), registered, records, registries
+    return ids, frozenset(authors), registered, registries
 
 
 def _risk(request, ids, registries, policy):
@@ -475,10 +481,11 @@ def valid_exceptions(document, families):
             and all(_name(i) for i in revoked) and len(revoked) == len(set(revoked)))
 
 
-def _exception(request, snapshot, policy, ids, authors, lock, records, purpose, stage):
+def _exception(request, snapshot, policy, ids, authors, lock, purpose, stage):
     """(verified, None) when the managed approval is exactly this launch, else (None, code). The early check
-    has no prompt yet; the permit check always compares the approved input digest. Any permit naming the
-    approval consumed it, voided or not."""
+    has no prompt yet; the permit check always compares the approved input digest. Any ledger line naming the
+    approval consumed it: a permit voided or not, on any task, or a line whose task cannot be read. Only this
+    approval is refused for it; the launch skips such a line like any other damaged line outside the set."""
     approval_id = request["exception_id"]
     if not _name(approval_id):
         return None, "AUTHOR-EXCEPTION-FORMAT"
@@ -495,7 +502,7 @@ def _exception(request, snapshot, policy, ids, authors, lock, records, purpose, 
     at = _instant(request["now"])
     if at is None or not _instant(approval["not_before"]) <= at < _instant(approval["expires_at"]):
         return None, "AUTHOR-EXCEPTION-EXPIRED"
-    if sum(r["type"] == "permit" and r["exception_id"] == approval_id for r in records) >= approval["max_uses"]:
+    if sum(r.get("exception_id") == approval_id for r in snapshot["permits"]) >= approval["max_uses"]:
         return None, "AUTHOR-EXCEPTION-CONSUMED"
     if approval["input_sha256"] == policy["probe"]["input_sha256"] or purpose != "work":
         return None, "AUTHOR-EXCEPTION-PROBE"
@@ -547,7 +554,7 @@ def evaluate(request, snapshot, policy, stage="early"):
                 raise _Refusal(["PROBE-IDENTITY"])
             if request["ack"]:
                 _deny("review-ack")
-        ids, authors, registered, records, registries = _view(request, snapshot, policy, warnings)
+        ids, authors, registered, registries = _view(request, snapshot, policy, warnings)
         lock = writer_lock(authors, registered)
         facts.update(linked_ids=sorted(ids), authors_before=sorted(authors),
                      lock_before={"state": lock[0], "family": lock[1]})
@@ -586,7 +593,7 @@ def evaluate(request, snapshot, policy, stage="early"):
             _probe_home(request["home"])
         exception = None
         if request["exception_id"]:
-            exception, code = _exception(request, snapshot, policy, ids, authors, lock, records, purpose, stage)
+            exception, code = _exception(request, snapshot, policy, ids, authors, lock, purpose, stage)
             if code:
                 raise _Refusal([code] + [c for c in decide()["codes"] if c != code])
         decision = decide(exception)
@@ -626,12 +633,30 @@ def refusal_record(request, result, at, entry):
             "exception_id": exception_id if isinstance(exception_id, str) else None}
 
 
+def _unissuable(request, snapshot, permit_id):
+    """(code, reason) when an admitted launch still cannot have this permit line, else None: the line names the
+    actual run by a usable id (the outer run, for an isolated entry), and its proposed id is one no ledger line
+    holds yet, damaged lines and voids included, so appending it cannot collide."""
+    if not _name(request.get("run_id")):
+        return DENIED, "run-id"
+    if not _name(permit_id) or any(r.get("permit_id") == permit_id for r in snapshot.get("permits", [])):
+        return "AUTHOR-PERMIT-WRITE", "permit-id"
+    return None
+
+
 def issue_permit(request, snapshot, policy, permit_id, at=DEFAULT_AT, entry="host"):
     """The authoritative check as one pure step: {result, permit, permit_sha256, refusal, audit_written}.
 
-    A real wrapper does this under its global launch lock, appends the permit as one line and syncs it to disk
-    before any model process starts. Here nothing is written; the caller decides what to keep."""
+    The permit-stage decision comes first; only then is the line itself checked (_unissuable), so no earlier
+    code changes. A real wrapper does this under its global launch lock, appends the permit as one line and syncs
+    it to disk before any model process starts. Here nothing is written; the caller decides what to keep."""
     result = evaluate(request, snapshot, policy, stage="permit")
+    unissuable = _unissuable(request, snapshot, permit_id) if result["allowed"] else None
+    if unissuable:
+        # Refused at the last step: the facts stand, no approval is consumed and no lock is taken.
+        code, reason = unissuable
+        result = {**result, "allowed": False, "code": code, "codes": [code], "reason": reason,
+                  "missing_approval": None, "affects_lock": False, "exception_id": None}
     if not result["allowed"]:
         unavailable = snapshot.get("unavailable", []) if isinstance(snapshot, dict) else []
         written = not (isinstance(unavailable, list) and "refusal_audit" in unavailable)
@@ -650,10 +675,13 @@ def issue_permit(request, snapshot, policy, permit_id, at=DEFAULT_AT, entry="hos
 def permit_evidence(row, rows, records, require=False, outer_run_id=None):
     """(status, errors) of one run record's launch permit, for a delivery check.
 
-    A v2 row names exactly one permit, by id and digest, of its own task, family and role and its own run (or
-    the outer run an isolated entry signed for, OUTER_RUN_ID). No other row may name it, a voided permit cannot
-    stand behind a recorded run (a void counts only after the permit, as at launch), and the actual families are
-    the permit's one family. Older rows are legacy: reported, and failed only with REQUIRE (delivery entries)."""
+    A v2 row names exactly one permit, by id and digest: a permit line well formed as at launch, of the row's own
+    task, family and role, and of the row's own run (or of OUTER_RUN_ID, the outer run an isolated entry signed
+    for, once the caller has verified it). The row's run id must be usable: two missing ids never match. No other
+    row may name the permit. Other lines with its id are read as at launch: only a well-formed never_started void
+    of the same task, after the permit, voids it (and a voided permit cannot stand behind a recorded run); such a
+    void of another task is an id collision, and a damaged line naming the id is never skipped. The actual
+    families are the permit's one family. Older rows are legacy: reported, and failed only with REQUIRE."""
     if not isinstance(row, dict) or not isinstance(rows, list):
         return "invalid", ["run record unreadable"]
     if row.get("author_launch_policy") != POLICY:
@@ -673,12 +701,24 @@ def permit_evidence(row, rows, records, require=False, outer_run_id=None):
         errors.append("launch permit named by several runs")
     if permit_sha256(permit) != row.get("launch_permit_sha256"):
         errors.append("launch permit digest mismatch")
-    if (permit.get("work_id") != row.get("work_id") or permit.get("family") != row.get("engine")
-            or permit.get("role") != row.get("role")):
+    # The row's engine is the one family the permit line may name; a missing value never matches.
+    family = (row.get("engine"),) if _name(row.get("engine")) else ()
+    if not (_valid_permit(permit, family)
+            and (permit["work_id"], permit["role"]) == (row.get("work_id"), row.get("role"))):
         errors.append("launch permit identity mismatch")
-    if permit.get("run_id") != row.get("run_id") and not (outer_run_id and permit.get("run_id") == outer_run_id):
+    run_id = row.get("run_id")
+    if not _name(run_id):
+        errors.append("run id missing")
+    elif permit.get("run_id") != run_id and not (_name(outer_run_id) and permit.get("run_id") == outer_run_id):
         errors.append("launch permit run mismatch")
-    if any(r["type"] == "void" and r.get("permit_id") == permit_id for r in records[index + 1:]):
+    # Another permit line with this id was refused above; every other line with it is a void or damaged.
+    others = [(i, r) for i, r in enumerate(records) if i != index and r.get("permit_id") == permit_id]
+    if any(not _valid_void(r) for _, r in others):
+        errors.append("launch permit named by a damaged ledger line")
+    later = [r["work_id"] for i, r in others if i > index and _valid_void(r)]
+    if any(work_id != permit.get("work_id") for work_id in later):
+        errors.append("launch permit not unique")
+    if permit.get("work_id") in later:
         errors.append("launch permit voided but the run is recorded")
     if row.get("actual_engine_families") != [permit.get("family")]:
         errors.append("actual engine families differ from the launch permit")

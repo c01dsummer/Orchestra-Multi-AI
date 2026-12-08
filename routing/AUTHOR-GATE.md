@@ -61,7 +61,7 @@
 9. 引用例外时先核对例外（第七节）。例外不可用时，例外码为主码，其余硬判定码随后。
 10. 硬判定（下方伪代码）。
 11. 要求知情声明的正式任务，声明须逐字等于 `〈任务编号〉:〈家族〉:〈角色〉`。声明排在硬判定之后，不解除任何拒绝。
-12. 权威许可阶段写许可失败（复审许可也一样）：`AUTHOR-PERMIT-WRITE`。
+12. 权威许可阶段（复审许可也一样）：写许可失败 `AUTHOR-PERMIT-WRITE`。随后核对许可行本身：没有可用的运行标识（第八节）为 `AUTHOR-LAUNCH-DENIED`；拟用的 `permit_id` 不合编号语法，或已被账本中任一行使用（作废记录、损坏行也算），为 `AUTHOR-PERMIT-WRITE`，追加后不会出现编号冲突。早检不要求运行标识。
 
 ```text
 lock = 写方锁(A, 受管登记的写方锁)                  # none | locked(家族) | conflict | unknown
@@ -97,7 +97,7 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 | `AUTHOR-LAUNCH-DUAL-EXISTING` | 高风险关联集已有成对两家作者，且本次不是原写家续写 | 原写家：核实后经批准在受管登记写方锁（否则同时报 `AUTHOR-LOCK-UNKNOWN`），即可续写，不需要例外（第五节）；其他家族不能借登记接手，只能在登记后另用带 `lock_exception` 的受管例外（未登记时例外不可用）；之后都不恢复模型复审 |
 | `AUTHOR-LAUNCH-SECOND-FAMILY` | 本次启动会让第二家成为高风险作者 | 受管例外；scope 为 all 时通常同时报 `AUTHOR-LOCK-MISMATCH`，须带 `lock_exception`；之后仍不恢复模型复审 |
 | `AUTHOR-LOCK-BUSY` | 全局启动锁在有限等待内取不到 | 不可解除；稍后用同一身份重试 |
-| `AUTHOR-PERMIT-READ`、`AUTHOR-PERMIT-WRITE`、`AUTHOR-PERMIT-FORMAT` | 许可账本或锁读不了、写不进或格式坏 | 不可解除；修复状态后用同一身份重试 |
+| `AUTHOR-PERMIT-READ`、`AUTHOR-PERMIT-WRITE`、`AUTHOR-PERMIT-FORMAT` | 许可账本或锁读不了、写不进（含拟用的许可编号无效或已被占用）或格式坏 | 不可解除；修复状态或换用未占用的许可编号后，用同一身份重试 |
 | `AUTHOR-PERMIT-MISSING` | 隔离入口内层没有宿主封存的许可 | 不可解除；只能经宿主入口启动 |
 | `AUTHOR-POLICY` | 受管策略缺失、版本不符或无效 | 修复受管策略 |
 | `AUTHOR-SOURCE-REGISTRY-READ`、`AUTHOR-SOURCE-REGISTRY-FORMAT`、`AUTHOR-SOURCE-REGISTRY-ENTRY`、`AUTHOR-SOURCE-RELATIONS` | 登记读不了、结构坏，或关联集内的作者、写方锁、parents 关系无效 | 人工核对来源，不自动修复 |
@@ -109,7 +109,7 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 | `PROBE-ISOLATION-CWD` | 探测目录不中性 | 不传目录，让运行器自建；或换成核验通过的目录 |
 | `PROBE-ISOLATION-UNVERIFIED` | 用户级指令文件存在而本入口不能证明已遮蔽，或没有核查结果 | 改读本地状态，或用不发模型请求的用量工具 |
 | `AUTHOR-EXCEPTION-SOURCE`、`AUTHOR-EXCEPTION-FORMAT`、`AUTHOR-EXCEPTION-NOT-FOUND`、`AUTHOR-EXCEPTION-REVOKED`、`AUTHOR-EXCEPTION-EXPIRED`、`AUTHOR-EXCEPTION-CONSUMED`、`AUTHOR-EXCEPTION-PROBE`、`AUTHOR-EXCEPTION-MISMATCH`、`AUTHOR-EXCEPTION-SCOPE`、`AUTHOR-EXCEPTION-INPUT` | 受管例外不可用，或不精确对应本次启动（第七节） | 另行批准并经受管发布流程写入 |
-| `AUTHOR-LAUNCH-DENIED` | 没有专属码的其他拒绝：请求格式、复审门禁、临时编号身份、知情声明、风险冲突、不受信登记中的 `human` | 按说明改正 |
+| `AUTHOR-LAUNCH-DENIED` | 没有专属码的其他拒绝：请求格式、复审门禁、临时编号身份、知情声明、风险冲突、不受信登记中的 `human`、权威许可缺可用的运行标识 | 按说明改正 |
 
 `missing_approval` 字段按主码给出解除所需的批准类型：`AUTHOR-LOCK-CONFLICT` 为 writer_lock_reconciliation，`AUTHOR-LOCK-UNKNOWN` 为 writer_lock_registration，`AUTHOR-LOCK-MISMATCH` 为 lock_exception，两个第二家码为 second_family_exception，其余为 null。
 
@@ -150,7 +150,7 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
   - `acknowledges`：恰为 `second_family_becomes_author` 与 `dual_author_blocks_model_review` 两项；
   - `lock_exception`：布尔值，为 true 才越过写方锁。
   - 文档另有 `revoked` 列表。
-- **核对顺序**：引用或文档格式不符 `AUTHOR-EXCEPTION-FORMAT`；文档读不到 `AUTHOR-EXCEPTION-SOURCE`；没有该 id `AUTHOR-EXCEPTION-NOT-FOUND`；已撤销 `AUTHOR-EXCEPTION-REVOKED`；不在有效期或时间无法证明 `AUTHOR-EXCEPTION-EXPIRED`；已被任一许可引用（作废的也算）`AUTHOR-EXCEPTION-CONSUMED`；批准的输入等于固定探测提示的摘要或用途不是 work `AUTHOR-EXCEPTION-PROBE`；任务、新家族、角色、用途不符 `AUTHOR-EXCEPTION-MISMATCH`；关联集摘要、启动前作者家族或写方锁有变化（锁为 unknown 或 conflict 时例外不可用）`AUTHOR-EXCEPTION-SCOPE`；权威许可阶段提示摘要不符 `AUTHOR-EXCEPTION-INPUT`。
+- **核对顺序**：引用或文档格式不符 `AUTHOR-EXCEPTION-FORMAT`；文档读不到 `AUTHOR-EXCEPTION-SOURCE`；没有该 id `AUTHOR-EXCEPTION-NOT-FOUND`；已撤销 `AUTHOR-EXCEPTION-REVOKED`；不在有效期或时间无法证明 `AUTHOR-EXCEPTION-EXPIRED`；许可账本中已有任一行引用该 id（作废的许可、其他任务的许可，以及任务归属损坏、读不出任务的行都算）`AUTHOR-EXCEPTION-CONSUMED`，这样的损坏行在读来源时照旧处理（关联集内拒绝，集外告警跳过），只是跳过不会让这一个例外重新可用，其余记录照常读取；批准的输入等于固定探测提示的摘要或用途不是 work `AUTHOR-EXCEPTION-PROBE`；任务、新家族、角色、用途不符 `AUTHOR-EXCEPTION-MISMATCH`；关联集摘要、启动前作者家族或写方锁有变化（锁为 unknown 或 conflict 时例外不可用）`AUTHOR-EXCEPTION-SCOPE`；权威许可阶段提示摘要不符 `AUTHOR-EXCEPTION-INPUT`。
 - **原子消费**：早检核对除提示摘要外的各项，不消费。权威许可在全局锁内复核，把 `exception_id` 写进同一条许可，即为消费：并发复用最多一个成功，崩溃遗留不会重复执行。
 - **效果**：例外只放行这一次写作。用后关联集已有两家作者：没有受管写方锁登记时，非复审启动会被 `AUTHOR-LOCK-UNKNOWN`、`AUTHOR-LAUNCH-DUAL-EXISTING` 拒绝；核实并登记原写家后只有原写家可以续写（第五节），其他家族仍须另行批准的例外。高风险复审仍被复审门禁拒绝。**例外与原写家续写都不恢复模型复审。**复审、探测与后台调度不接受例外。
 - **信任边界**：执行器只校验批准的形状，以及它与本次启动是否精确对应，**不认证** `approval_source`、`approval_digest`、`verified_by` 的真伪；信任来自受管发布流程，即合并并经授权安装后的配置。同一用户任意改写本地配置，超出自校验能力。每一次第二家写作例外都应逐任务、逐次另行批准，并经受管发布流程写入。
@@ -162,8 +162,8 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 | 字段 | 含义 |
 | --- | --- |
 | `type` | 固定为 permit |
-| `permit_id` | 许可的唯一标识 |
-| `run_id` | 本次运行标识；隔离入口记外层运行标识，内层运行须有可核对的对应记录 |
+| `permit_id` | 许可的唯一标识；追加前核对：合编号语法，且未被账本中任一行使用（作废记录、损坏行也算） |
+| `run_id` | 本次运行标识，必填且须可用：与 `permit_id` 同一编号语法（ASCII 字母或数字开头，其后为字母、数字或 `._-`，至多 128 个字符）；早检时可以还没有。隔离入口记外层运行标识，内层运行须有可核对的对应记录 |
 | `work_id` | 规范任务编号 |
 | `linked_ids_sha256` | 关联集摘要：编号升序排成 JSON 数组（与参考实现 `linked_ids_sha256()` 相同）后的 SHA-256 |
 | `authors_before` | 启动前的作者家族，升序 |
@@ -178,7 +178,8 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 | `entry` | 签发入口的标签，由使用者定义（如宿主普通入口、隔离入口外层） |
 | `issued_at` | 带时区的签发时间 |
 
-- **作废记录**：`type` 为 void，另有 `permit_id`、`run_id`、`work_id`、`reason`（固定为 never_started）、`entry`、`voided_at`。void 只对在它之前出现的同 id 许可有效，`work_id` 须与该许可相同。`permit_id` 在账本内唯一；编号冲突按第四节第 5 步处理。
+- **作废记录**：`type` 为 void，另有 `permit_id`、`run_id`、`work_id`、`reason`（固定为 never_started）、`entry`、`voided_at`。void 只对在它之前出现的同 id 许可有效，`work_id` 须与该许可相同；字段不全或 `reason` 不是 never_started 的 void 是损坏行，不作废任何许可。`permit_id` 在账本内唯一；编号冲突按第四节第 5 步处理。
+- **旧许可读回**：启动判定读账本时不要求许可行带 `run_id`，此前签发的许可照样计作者、占锁、消费例外；运行标识只约束新签发的许可与 v2 交付证据。
 - **许可摘要** `permit_sha256`：许可记录规范 JSON（键排序、无多余空格、保留 UTF-8）的 SHA-256。运行记录写入 `launch_permit_id`、`launch_permit_sha256`，另带 `author_launch_policy`（值为 author-launch/v2）与 `purpose`。
 - **只读核查**（可选）：列出没有运行结果、也未作废的许可，供负责人核对；只读，不修改。
 
@@ -195,9 +196,9 @@ E    = {engine} ∪ {受管表识别出的解析后模型家族}
 对 `author_launch_policy` 为 author-launch/v2 的运行记录，交付证据检查要求：
 
 - 许可在同一许可账本中存在且唯一，`launch_permit_sha256` 等于许可摘要；
-- `work_id`、`engine`（对应许可的 `family`）、`role` 一致，`run_id` 一致，或隔离入口经可核对的记录对应到外层许可；
+- 许可行按启动判定的格式完整，`work_id`、`engine`（对应许可的 `family`）、`role` 一致；运行记录的 `run_id` 须可用，并与许可的 `run_id` 一致，或隔离入口经可核对的记录对应到外层许可（外层运行标识同样须可用）。缺失值与缺失值不算一致；
 - 同一许可只被一条运行记录引用；
-- 许可未被作废（只看许可之后的同 id 作废记录，与启动判定同一口径；作废了却有运行记录，视为矛盾）；
+- 许可未被作废，与启动判定同一口径：只有许可之后、格式有效且 `work_id` 与许可相同的 void 才算作废（作废了却有运行记录，视为矛盾）；许可之后属于其他任务的同 id void 是编号冲突，按许可不唯一处理；账本中写着该许可编号的损坏行不跳过，判失败；
 - `actual_engine_families` 恰为 `[许可家族]`。
 
 结论为 verified、invalid、missing 或 legacy。旧记录（无策略字段或旧版本）默认只标 legacy，不追溯判失败；交付入口使用严格模式，旧记录与无许可记录一律失败。人工合并、安装等只靠人记得检查的入口不受门禁强制，不能报成受保护。
@@ -211,7 +212,7 @@ python3 -B tools/author-gate-reference/author_gate.py examples/author-gate/vecto
 python3 -B -m unittest discover -s tools/author-gate-reference -v
 ```
 
-- `evaluate(request, snapshot, policy, stage)` 返回判定、全部码、`missing_approval`、用途、关联集与作者等事实；`stage` 为 early 或 permit。`issue_permit(...)` 是权威许可的纯计算版本，返回许可记录与摘要，或拒绝审计记录。`permit_evidence(...)` 给出交付证据结论。输入输出字段见 [组件说明](../tools/author-gate-reference/README.md)。
+- `evaluate(request, snapshot, policy, stage)` 返回判定、全部码、`missing_approval`、用途、关联集与作者等事实；`stage` 为 early 或 permit。`issue_permit(...)` 是权威许可的纯计算版本，含第四节第 12 步对许可行本身的核对，返回许可记录与摘要，或拒绝审计记录；`evaluate(..., stage="permit")` 只给判定，自行写许可的调用方须同样核对运行标识与许可编号。`permit_evidence(...)` 给出交付证据结论。输入输出字段见 [组件说明](../tools/author-gate-reference/README.md)。
 - 参考判定只按调用方给出的快照与观测计算（例如目录权限、用户级指令是否存在），不核实观测真伪，也不提供锁和落盘。
 - 向量分单条向量与串行序列。序列中权威许可按顺序写入，只模拟锁内串行；真实并发、崩溃和落盘须在私有执行器里用多进程测试。
 - 私有执行器不应导入本仓库代码；用同构测试对照这些向量保证语义一致。两者不一致时须修正其一，不能用参考判定通过代替执行器测试。
