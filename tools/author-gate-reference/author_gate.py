@@ -382,13 +382,14 @@ def _risk(request, ids, registries, policy):
     risk = request["risk"]
     if request["role"] == "review" and not risk:
         _deny("risk-required")
+    # A stated value is checked before the managed registry raises it: high risk never hides an invalid one.
+    if risk and risk not in ("normal", "high"):
+        _deny("risk-invalid")
     if registered:
         if risk == "normal":
             _deny("risk-conflict")
         risk = "high"
     risk = risk or "normal"
-    if risk not in ("normal", "high"):
-        _deny("risk-invalid")
     if request["role"] == "review" and risk == "high" and request["engine"] not in policy["high_risk_pair"]:
         _deny("review-high-risk-family")
     return risk
@@ -459,8 +460,11 @@ def linked_ids_sha256(ids):
 
 
 def _instant(value):
+    # A terminal Z (UTC) reads as +00:00 for parsing only, as Python 3.11 and newer read it and 3.10 does not; the
+    # value itself, as recorded and digested, is never changed.
     try:
-        at = dt.datetime.fromisoformat(value) if isinstance(value, str) else None
+        text = value[:-1] + "+00:00" if isinstance(value, str) and value.endswith("Z") else value
+        at = dt.datetime.fromisoformat(text) if isinstance(text, str) else None
     except ValueError:
         return None
     return at if at is not None and at.tzinfo is not None else None
@@ -700,17 +704,17 @@ def issue_permit(request, snapshot, policy, permit_id, at=DEFAULT_AT, entry="hos
 
 def _issued_v2(permit):
     """Whether a permit line is one issue_permit writes under the current policy: every field of section 8, nothing
-    else, policy author-launch/v2 and an issuance time with its zone. The launch still counts older lines, whatever
-    their issued_at; only a v2 delivery needs this."""
+    else, policy author-launch/v2, risk normal or high and an issuance time with its zone. The launch still counts
+    older lines, whatever their risk and issued_at; only a v2 delivery needs this."""
     return (set(permit) == set(PERMIT_FIELDS) and permit["policy"] == POLICY
-            and _instant(permit["issued_at"]) is not None)
+            and permit["risk"] in ("normal", "high") and _instant(permit["issued_at"]) is not None)
 
 
 def permit_evidence(row, rows, records, require=False, outer_run_id=None, families=None):
     """(status, errors) of one run record's launch permit, for a delivery check.
 
-    A v2 row names exactly one permit, by id and digest: a complete permit line of the current policy with a zoned
-    issuance time, of the row's own task, family and role, and of the row's own run (or of OUTER_RUN_ID, the outer
+    A v2 row names exactly one permit, by id and digest: a complete permit line issued under the current policy
+    (_issued_v2), of the row's own task, family and role, and of the row's own run (or of OUTER_RUN_ID, the outer
     run an isolated entry signed for, once the caller has verified it). The row's run id must be usable: two missing
     ids never match. No other row may name the permit. Every line with its id is first read as at launch: a permit
     line of one of FAMILIES (the managed policy's families, when the caller has them; a line of another family is
